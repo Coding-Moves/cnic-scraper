@@ -97,6 +97,7 @@ type RecognizedSide = {
 
 type SideClassification = "front" | "back" | "unknown";
 type TesseractWorker = Awaited<ReturnType<typeof createWorker>>;
+type RecognizedSides = { first: RecognizedSide; second: RecognizedSide; worker: TesseractWorker };
 
 function fail(code: CnicScraperErrorCode, message: string): never {
   throw new CnicScraperError(code, message);
@@ -311,7 +312,7 @@ async function registrarCueFromCrop(worker: TesseractWorker, grayscale: Buffer, 
   return /\bREGISTRAR\b/u.test(text) && /\bGENERAL\b/u.test(text);
 }
 
-async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<[RecognizedSide, RecognizedSide]> {
+async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
   const worker = await createWorker("eng", undefined, {
     langPath: englishData.langPath,
     gzip: englishData.gzip,
@@ -352,9 +353,14 @@ async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Pr
       return { text, color, rotateRadians, hasQrCode, hasRegistrarCue };
     };
 
-    return [await analyzeSide(first, firstResult), await analyzeSide(second, secondResult)];
-  } finally {
+    const [firstRecognized, secondRecognized] = await Promise.all([
+      analyzeSide(first, firstResult),
+      analyzeSide(second, secondResult),
+    ]);
+    return { first: firstRecognized, second: secondRecognized, worker };
+  } catch (error) {
     await worker.terminate();
+    throw error;
   }
 }
 
@@ -430,6 +436,48 @@ function extractFields(frontText: string, backText: string): CnicFields {
   };
 }
 
+async function refineImagePairNames(worker: TesseractWorker, frontColor: Buffer, fields: CnicFields): Promise<CnicFields> {
+  const { width = 0, height = 0 } = await sharp(frontColor).metadata();
+  if (width < 500 || height < 300 || width / height < 1.35 || width / height > 2.1) return fields;
+
+  await worker.setParameters({
+    tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK,
+    preserve_interword_spaces: "1",
+  });
+  const cropField = async (leftRatio: number, topRatio: number, widthRatio: number, heightRatio: number) => {
+    const crop = await sharp(frontColor)
+      .extract({
+        left: Math.round(width * leftRatio),
+        top: Math.round(height * topRatio),
+        width: Math.round(width * widthRatio),
+        height: Math.round(height * heightRatio),
+      })
+      .resize({ width: 1800, fit: "inside", withoutEnlargement: false })
+      .normalize()
+      .sharpen()
+      .png()
+      .toBuffer();
+    return (await worker.recognize(crop)).data.text;
+  };
+
+  const [nameText, fatherText] = await Promise.all([
+    cropField(0.25, 0.17, 0.48, 0.15),
+    cropField(0.25, 0.36, 0.52, 0.16),
+  ]);
+  const name = valueAfterLabel(nameText, /(?:^|\b)(?:full\s+)?name\b/iu, /\b(?:father|husband)\s*$/iu);
+  const fatherName = valueAfterLabel(fatherText, /(?:^|\b)father(?:\s*\/\s*husband)?\s+name\b/iu);
+  const isUsableName = (value: string) => {
+    const words = value.split(/\s+/u).filter(Boolean);
+    return words.length >= 2 && words.every((word) => /^[\p{L}][\p{L}'’.-]*$/u.test(word));
+  };
+
+  return {
+    ...fields,
+    fullName: isUsableName(name) ? name : fields.fullName,
+    fatherName: isUsableName(fatherName) ? fatherName : fields.fatherName,
+  };
+}
+
 async function cropPortrait(frontColor: Buffer, portraitSide: "left" | "right"): Promise<Buffer> {
   const { width = 0, height = 0 } = await sharp(frontColor).metadata();
   if (width < 200 || height < 120) fail("CNIC_UNREADABLE", "The CNIC portrait could not be cropped. Upload a clearer front image.");
@@ -479,29 +527,34 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
     emit({ step: "checking_clarity", state: "completed" });
 
     emit({ step: "reading_sides", state: "started" });
-    const [firstRecognized, secondRecognized] = await recognizeSides(first, second);
-    const firstSide = classifyCnicSide(firstRecognized.text, firstRecognized);
-    const secondSide = classifyCnicSide(secondRecognized.text, secondRecognized);
-    const failure = orientationFailure(firstSide, secondSide);
-    if (failure) throw failure;
-    const front = firstSide === "front" ? firstRecognized : secondRecognized;
-    const back = firstSide === "back" ? firstRecognized : secondRecognized;
-    const fields = extractFields(front.text, back.text);
-    if (!fields.cnicNumber) fail("CNIC_UNREADABLE", "The 13-digit identity number could not be read. Upload a clearer front side.");
-    emit({ step: "reading_sides", state: "completed" });
+    const recognized = await recognizeSides(first, second);
+    try {
+      const firstSide = classifyCnicSide(recognized.first.text, recognized.first);
+      const secondSide = classifyCnicSide(recognized.second.text, recognized.second);
+      const failure = orientationFailure(firstSide, secondSide);
+      if (failure) throw failure;
+      const front = firstSide === "front" ? recognized.first : recognized.second;
+      const back = firstSide === "back" ? recognized.first : recognized.second;
+      let fields = extractFields(front.text, back.text);
+      if (!fields.cnicNumber) fail("CNIC_UNREADABLE", "The 13-digit identity number could not be read. Upload a clearer front side.");
+      emit({ step: "reading_sides", state: "completed" });
 
-    emit({ step: "extracting_fields", state: "started" });
-    const portraitImage = await cropPortrait(front.color, options.portraitSide ?? "right");
-    emit({ step: "extracting_fields", state: "completed" });
-    return {
-      fields,
-      frontImage: front.color,
-      backImage: back.color,
-      portraitImage,
-      sharpness: firstSide === "front"
-        ? { front: firstSharpness, back: secondSharpness }
-        : { front: secondSharpness, back: firstSharpness },
-    };
+      emit({ step: "extracting_fields", state: "started" });
+      if (files.length === 2) fields = await refineImagePairNames(recognized.worker, front.color, fields);
+      const portraitImage = await cropPortrait(front.color, options.portraitSide ?? "right");
+      emit({ step: "extracting_fields", state: "completed" });
+      return {
+        fields,
+        frontImage: front.color,
+        backImage: back.color,
+        portraitImage,
+        sharpness: firstSide === "front"
+          ? { front: firstSharpness, back: secondSharpness }
+          : { front: secondSharpness, back: firstSharpness },
+      };
+    } finally {
+      await recognized.worker.terminate();
+    }
   } catch (error) {
     if (error instanceof CnicScraperError) throw error;
     throw new CnicScraperError("PROCESSING_FAILED", "The CNIC files could not be processed. Check the files and try again.");
