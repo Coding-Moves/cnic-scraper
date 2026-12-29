@@ -72,7 +72,7 @@ const result = await scanCnicFiles([
 After the repository is available to your app, the same call works with the GitHub package source:
 
 ```sh
-npm install git+https://github.com/Muawiya-contact/cnic-scraper.git
+npm install git+https://github.com/Coding-Moves/cnic-scraper.git
 ```
 
 You can receive processing updates without exposing OCR text:
