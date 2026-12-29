@@ -63,6 +63,22 @@ export type CnicScanResult = {
   sharpness: { front: number; back: number };
 };
 
+export type CnicJsonGender = "male" | "female";
+
+export type CnicJsonResult = {
+  schemaVersion: 1;
+  cnicNumber: string;
+  cnicNumberDigits: string;
+  fullName: string | null;
+  fatherName: string | null;
+  dateOfBirth: string | null;
+  gender: CnicJsonGender | null;
+  currentAddress: string | null;
+  permanentAddress: string | null;
+  portraitImage: { mimeType: "image/jpeg"; base64: string } | null;
+  sharpness: { front: number; back: number };
+};
+
 type NormalizedSide = {
   color: Buffer;
   grayscale: Buffer;
@@ -490,4 +506,47 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
     if (error instanceof CnicScraperError) throw error;
     throw new CnicScraperError("PROCESSING_FAILED", "The CNIC files could not be processed. Check the files and try again.");
   }
+}
+
+function nullableText(value: string): string | null {
+  const normalized = value.replace(/\s+/gu, " ").trim();
+  return normalized || null;
+}
+
+function normalizeDateOfBirth(value: string): string | null {
+  const match = normalizeDigits(value).trim().match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/u);
+  if (!match) return null;
+
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return null;
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+/** Convert OCR output to a JSON-safe object without serializing full card images. */
+export function serializeCnicResult(result: CnicScanResult): CnicJsonResult {
+  const cnicNumberDigits = result.fields.cnicNumber.replace(/\D/gu, "");
+  const gender = /^female$/iu.test(result.fields.gender)
+    ? "female"
+    : /^male$/iu.test(result.fields.gender)
+      ? "male"
+      : null;
+
+  return {
+    schemaVersion: 1,
+    cnicNumber: result.fields.cnicNumber,
+    cnicNumberDigits,
+    fullName: nullableText(result.fields.fullName),
+    fatherName: nullableText(result.fields.fatherName),
+    dateOfBirth: normalizeDateOfBirth(result.fields.dateOfBirth),
+    gender,
+    currentAddress: nullableText(result.fields.currentAddress),
+    permanentAddress: nullableText(result.fields.permanentAddress),
+    portraitImage: result.portraitImage.length
+      ? { mimeType: "image/jpeg", base64: result.portraitImage.toString("base64") }
+      : null,
+    sharpness: { front: result.sharpness.front, back: result.sharpness.back },
+  };
 }

@@ -26,19 +26,39 @@ From the other project, install this folder by path. Adjust the relative path fo
 npm install file:../cnic-scraper
 ```
 
-Then call the scraper from a server route or other trusted server code:
+Then call the scraper from a server route or other trusted server code. Use `serializeCnicResult()` when the caller needs a JSON-safe response:
 
 ```ts
 import { readFile } from "node:fs/promises";
-import { scanCnicFiles } from "cnic-scraper";
+import { scanCnicFiles, serializeCnicResult } from "cnic-scraper";
 
 const result = await scanCnicFiles([
   { name: "front.jpg", buffer: await readFile(frontPath) },
   { name: "back.jpg", buffer: await readFile(backPath) },
 ]);
 
-// Keep these values server-side and save images in private storage.
-const { fields, frontImage, backImage, portraitImage } = result;
+// Keep this data server-side and return it from your own authenticated API.
+res.json(serializeCnicResult(result));
+```
+
+The JSON serializer returns typed strings, nullable fields, an ISO `YYYY-MM-DD` birth date, a `male`/`female` gender value, and the cropped portrait as base64 JPEG. The CNIC is a string (formatted and digits-only), not a JSON number: it is an identifier, and a numeric type can remove leading zeroes. Full front and back images are not included in the JSON object.
+
+The response shape is:
+
+```json
+{
+  "schemaVersion": 1,
+  "cnicNumber": "00000-0000000-0",
+  "cnicNumberDigits": "0000000000000",
+  "fullName": "Example Person",
+  "fatherName": null,
+  "dateOfBirth": "2006-03-11",
+  "gender": "female",
+  "currentAddress": null,
+  "permanentAddress": null,
+  "portraitImage": { "mimeType": "image/jpeg", "base64": "..." },
+  "sharpness": { "front": 120.5, "back": 98.25 }
+}
 ```
 
 For a PDF, pass one file instead:
@@ -90,6 +110,10 @@ The QR detector uses only whether a QR code exists. The decoded payload is disca
 ## Duplicate checks and profile badges
 
 Those are application concerns. A consuming project should calculate a keyed fingerprint of the normalized CNIC number, enforce uniqueness in its own database, store the images privately, and issue a badge only after the surrounding product flow succeeds. A readable card and a matching format do not establish official government authenticity.
+
+## Coding Moves page
+
+Project overview: <https://codingmoves.com/lab/cnic-scraper/>
 
 ## Development checks
 
