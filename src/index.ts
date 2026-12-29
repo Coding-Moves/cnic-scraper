@@ -1,0 +1,459 @@
+import { createRequire } from "node:module";
+import sharp from "sharp";
+import jsQR from "jsqr";
+import { createWorker } from "tesseract.js";
+import { pdf } from "pdf-to-img";
+
+const require = createRequire(import.meta.url);
+const englishData = require("@tesseract.js-data/eng") as { langPath: string; gzip: boolean };
+const supportedFormats = new Set(["jpeg", "png", "webp", "tiff", "bmp"]);
+const maxInputPixels = 40_000_000;
+const maxImageBytes = 10 * 1024 * 1024;
+const maxPdfBytes = 15 * 1024 * 1024;
+const defaultSharpnessThreshold = 80;
+
+export type CnicScraperErrorCode =
+  | "MISSING_SIDE"
+  | "BLURRY_IMAGE"
+  | "INVALID_SIDES"
+  | "CNIC_UNREADABLE"
+  | "INVALID_FILE"
+  | "PROCESSING_FAILED";
+
+export class CnicScraperError extends Error {
+  constructor(
+    public readonly code: CnicScraperErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = "CnicScraperError";
+  }
+}
+
+export type CnicInputFile = {
+  buffer: Buffer;
+  name?: string;
+  mimeType?: string;
+};
+
+export type CnicFields = {
+  cnicNumber: string;
+  fullName: string;
+  fatherName: string;
+  dateOfBirth: string;
+  gender: string;
+  currentAddress: string;
+  permanentAddress: string;
+};
+
+export type CnicScanStep = "preparing_files" | "checking_clarity" | "reading_sides" | "extracting_fields";
+export type CnicProgressEvent = { step: CnicScanStep; state: "started" | "completed" };
+
+export type CnicScanOptions = {
+  minSharpness?: number;
+  portraitSide?: "left" | "right";
+  onProgress?: (event: CnicProgressEvent) => void;
+};
+
+export type CnicScanResult = {
+  fields: CnicFields;
+  frontImage: Buffer;
+  backImage: Buffer;
+  portraitImage: Buffer;
+  sharpness: { front: number; back: number };
+};
+
+type NormalizedSide = {
+  color: Buffer;
+  grayscale: Buffer;
+  width: number;
+  height: number;
+};
+
+type RecognizedSide = {
+  text: string;
+  color: Buffer;
+  rotateRadians: number;
+  hasQrCode: boolean;
+  hasRegistrarCue: boolean;
+};
+
+type SideClassification = "front" | "back" | "unknown";
+type TesseractWorker = Awaited<ReturnType<typeof createWorker>>;
+
+function fail(code: CnicScraperErrorCode, message: string): never {
+  throw new CnicScraperError(code, message);
+}
+
+function isPdf(buffer: Buffer) {
+  return buffer.subarray(0, 5).toString("ascii") === "%PDF-";
+}
+
+function validateFiles(files: readonly CnicInputFile[]) {
+  if (!files.length) fail("MISSING_SIDE", "Provide both CNIC sides as images or one two-page PDF.");
+  for (const file of files) {
+    if (!Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
+      fail("INVALID_FILE", "One of the selected CNIC files is empty or unreadable.");
+    }
+  }
+
+  if (files.length === 1 && isPdf(files[0].buffer)) {
+    if (files[0].buffer.length > maxPdfBytes) fail("INVALID_FILE", "The CNIC PDF is larger than 15 MB.");
+    return;
+  }
+  if (files.length === 1) fail("MISSING_SIDE", "Upload two CNIC images or one two-page PDF.");
+  if (files.length !== 2 || files.some((file) => isPdf(file.buffer))) {
+    fail("INVALID_SIDES", "Upload exactly two CNIC images or one two-page PDF.");
+  }
+  if (files.some((file) => file.buffer.length > maxImageBytes)) {
+    fail("INVALID_FILE", "Each CNIC image must be 10 MB or smaller.");
+  }
+}
+
+function getBmpDimensions(input: Buffer) {
+  if (input.length < 26) fail("INVALID_FILE", "This file is not a readable CNIC image.");
+
+  const dibHeaderSize = input.readUInt32LE(14);
+  let width: number;
+  let height: number;
+  if (dibHeaderSize === 12) {
+    width = input.readUInt16LE(18);
+    height = input.readUInt16LE(20);
+  } else if (dibHeaderSize >= 40) {
+    width = input.readInt32LE(18);
+    height = input.readInt32LE(22);
+  } else {
+    fail("INVALID_FILE", "This file is not a supported BMP image.");
+  }
+
+  const pixelOffset = input.readUInt32LE(10);
+  const pixelCount = width * Math.abs(height);
+  if (
+    width <= 0 ||
+    height === 0 ||
+    !Number.isSafeInteger(pixelCount) ||
+    pixelCount > maxInputPixels ||
+    pixelOffset < 14 + dibHeaderSize ||
+    pixelOffset >= input.length
+  ) {
+    fail("INVALID_FILE", "This BMP image is empty, too large, or malformed.");
+  }
+
+  return { width, height: Math.abs(height) };
+}
+
+async function decodeBmpToPng(input: Buffer): Promise<Buffer> {
+  const dimensions = getBmpDimensions(input);
+  try {
+    const { createCanvas, loadImage } = await import("@napi-rs/canvas");
+    const image = await loadImage(input);
+    if (image.width !== dimensions.width || image.height !== dimensions.height) {
+      fail("INVALID_FILE", "This BMP image could not be decoded.");
+    }
+    const canvas = createCanvas(image.width, image.height);
+    canvas.getContext("2d").drawImage(image, 0, 0);
+    return canvas.toBuffer("image/png");
+  } catch (error) {
+    if (error instanceof CnicScraperError) throw error;
+    fail("INVALID_FILE", "This file is not a readable BMP image.");
+  }
+}
+
+async function normalizeImage(input: Buffer): Promise<NormalizedSide> {
+  const imageInput = input.subarray(0, 2).toString("ascii") === "BM" ? await decodeBmpToPng(input) : input;
+  let metadata;
+  try {
+    metadata = await sharp(imageInput, { limitInputPixels: maxInputPixels, failOn: "error" }).metadata();
+  } catch {
+    fail("INVALID_FILE", "This file is not a readable CNIC image.");
+  }
+  if (!metadata.format || !supportedFormats.has(metadata.format) || !metadata.width || !metadata.height || (metadata.pages ?? 1) > 1) {
+    fail("INVALID_FILE", "Use one JPG, PNG, WebP, TIFF, or BMP image for each side.");
+  }
+
+  const color = await sharp(imageInput, { limitInputPixels: maxInputPixels, failOn: "error" })
+    .rotate()
+    .resize({ width: 2600, height: 2600, fit: "inside", withoutEnlargement: true })
+    .png({ compressionLevel: 6 })
+    .withMetadata({ density: 300 })
+    .toBuffer();
+  const grayscale = await sharp(color).grayscale().png({ compressionLevel: 6 }).toBuffer();
+  const dimensions = await sharp(color).metadata();
+  if (!dimensions.width || !dimensions.height) fail("INVALID_FILE", "This CNIC image could not be decoded.");
+  return { color, grayscale, width: dimensions.width, height: dimensions.height };
+}
+
+async function getPages(files: readonly CnicInputFile[]): Promise<[Buffer, Buffer]> {
+  validateFiles(files);
+  if (files.length === 2) return [files[0].buffer, files[1].buffer];
+
+  try {
+    const document = await pdf(`data:application/pdf;base64,${files[0].buffer.toString("base64")}`, { scale: 300 / 72 });
+    if (document.length < 2) fail("MISSING_SIDE", "The PDF needs a second page with the CNIC back.");
+    if (document.length !== 2) fail("INVALID_SIDES", "The CNIC PDF must contain exactly two pages.");
+    const [front, back] = await Promise.all([document.getPage(1), document.getPage(2)]);
+    return [Buffer.from(front), Buffer.from(back)];
+  } catch (error) {
+    if (error instanceof CnicScraperError) throw error;
+    fail("INVALID_FILE", "This PDF could not be read. Upload a valid two-page PDF or two images.");
+  }
+}
+
+function normalizeDigits(value: string) {
+  return value.replace(/[٠-٩۰-۹]/gu, (digit) => {
+    const code = digit.codePointAt(0) ?? 0;
+    const base = code >= 0x06f0 ? 0x06f0 : 0x0660;
+    return String(code - base);
+  });
+}
+
+function extractCnicNumber(value: string): string | null {
+  const match = normalizeDigits(value).match(/(?<!\d)(\d{5})[\s-]*(\d{7})[\s-]*(\d)(?!\d)/u);
+  return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
+}
+
+function classifyCnicSide(value: string, evidence: Pick<RecognizedSide, "hasQrCode" | "hasRegistrarCue">): SideClassification {
+  const text = normalizeDigits(value).toUpperCase().replace(/[^A-Z0-9\n]/gu, " ");
+  const cnicNumber = extractCnicNumber(value);
+  const strongFrontMarker = /NATIONAL\s+IDENTITY\s+CARD|IDENTITY\s+NUMBER/u.test(text);
+  const supportingFrontMarkers = [/\bPAKISTAN\b/u, /\bFATHER\b/u, /\bNAME\b/u]
+    .filter((marker) => marker.test(text)).length;
+  const backMarkers = [
+    /CURRENT\s+ADDRESS/u,
+    /PERMANENT\s+ADDRESS/u,
+    /REGISTRAR\s+GENERAL/u,
+  ].filter((marker) => marker.test(text)).length;
+
+  if (cnicNumber && (strongFrontMarker || supportingFrontMarkers >= 2)) return "front";
+  if (backMarkers >= 1 || evidence.hasQrCode || evidence.hasRegistrarCue) return "back";
+  return "unknown";
+}
+
+function hasRegistrarCue(value: string) {
+  const text = value.toUpperCase().replace(/[^A-Z]/gu, " ");
+  return /\bREGISTRAR\b/u.test(text) && /\bGENERAL\b/u.test(text);
+}
+
+async function imageHasQrCode(input: Buffer): Promise<boolean> {
+  const { data, info } = await sharp(input, { limitInputPixels: maxInputPixels, failOn: "error" })
+    .rotate()
+    .resize({ width: 1800, height: 1800, fit: "inside", withoutEnlargement: true })
+    .flatten({ background: "#fff" })
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  const pixels = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
+  return Boolean(jsQR(pixels, info.width, info.height, { inversionAttempts: "attemptBoth" }));
+}
+
+async function calculateSharpness(grayscale: Buffer): Promise<number> {
+  const { data, info } = await sharp(grayscale)
+    .resize({ width: 900, height: 900, fit: "inside", withoutEnlargement: true })
+    .greyscale()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  if (info.channels !== 1 || info.width < 4 || info.height < 4) return 0;
+
+  let sum = 0;
+  let squaredSum = 0;
+  let count = 0;
+  for (let y = 1; y < info.height - 1; y += 1) {
+    for (let x = 1; x < info.width - 1; x += 1) {
+      const index = y * info.width + x;
+      const laplacian = 4 * data[index] - data[index - 1] - data[index + 1] - data[index - info.width] - data[index + info.width];
+      sum += laplacian;
+      squaredSum += laplacian * laplacian;
+      count += 1;
+    }
+  }
+  const mean = sum / count;
+  return squaredSum / count - mean * mean;
+}
+
+async function registrarCueFromCrop(worker: TesseractWorker, grayscale: Buffer, rotateRadians: number) {
+  const correctedAngle = -(rotateRadians || 0) * (180 / Math.PI);
+  const oriented = Math.abs(correctedAngle) > 0.5
+    ? await sharp(grayscale).rotate(correctedAngle).png().toBuffer()
+    : grayscale;
+  const { width = 0, height = 0 } = await sharp(oriented).metadata();
+  if (width < 100 || height < 100) return false;
+
+  const crop = await sharp(oriented)
+    .extract({
+      left: 0,
+      top: Math.round(height * 0.47),
+      width: Math.round(width * 0.68),
+      height: Math.round(height * 0.22),
+    })
+    .resize({ width: 1800, fit: "inside", withoutEnlargement: true })
+    .png()
+    .toBuffer();
+  const result = await worker.recognize(crop, { rotateAuto: true });
+  const text = result.data.text.toUpperCase().replace(/[^A-Z]/gu, " ");
+  return /\bREGISTRAR\b/u.test(text) && /\bGENERAL\b/u.test(text);
+}
+
+async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<[RecognizedSide, RecognizedSide]> {
+  const worker = await createWorker("eng", undefined, {
+    langPath: englishData.langPath,
+    gzip: englishData.gzip,
+    cacheMethod: "none",
+  });
+  try {
+    const firstResult = await worker.recognize(first.grayscale);
+    const secondResult = await worker.recognize(second.grayscale);
+    const analyzeSide = async (side: NormalizedSide, result: Awaited<ReturnType<typeof worker.recognize>>) => {
+      let text = result.data.text;
+      let rotateRadians = result.data.rotateRadians ?? 0;
+      let hasQrCode = false;
+      let hasRegistrarCue = false;
+
+      if (classifyCnicSide(text, { hasQrCode, hasRegistrarCue }) === "unknown") {
+        hasQrCode = await imageHasQrCode(side.color);
+        if (!hasQrCode) {
+          const rotated = await worker.recognize(side.grayscale, { rotateAuto: true });
+          const rotatedText = rotated.data.text;
+          if (classifyCnicSide(rotatedText, { hasQrCode: false, hasRegistrarCue: false }) !== "unknown" || rotatedText.trim().length > text.trim().length) {
+            text = rotatedText;
+            rotateRadians = rotated.data.rotateRadians ?? 0;
+          }
+          if (classifyCnicSide(text, { hasQrCode: false, hasRegistrarCue: false }) === "unknown") {
+            hasRegistrarCue = await registrarCueFromCrop(worker, side.grayscale, rotateRadians);
+          }
+        }
+      }
+
+      const correctedAngle = -(rotateRadians || 0) * (180 / Math.PI);
+      const color = Math.abs(correctedAngle) > 0.5
+        ? await sharp(side.color).rotate(correctedAngle).png().toBuffer()
+        : side.color;
+      return { text, color, rotateRadians, hasQrCode, hasRegistrarCue };
+    };
+
+    return [await analyzeSide(first, firstResult), await analyzeSide(second, secondResult)];
+  } finally {
+    await worker.terminate();
+  }
+}
+
+function valueAfterLabel(text: string, label: RegExp): string {
+  const lines = normalizeDigits(text).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!label.test(line)) continue;
+    const value = line.replace(label, "").replace(/^\s*[:\-–—|]?\s*/u, "").trim();
+    if (value.length > 1) return value.slice(0, 240);
+    const next = lines[index + 1]?.trim() ?? "";
+    if (next && !/^(?:name|father|gender|date|identity|current|permanent|address|registrar)\b/iu.test(next)) {
+      return next.slice(0, 240);
+    }
+  }
+  return "";
+}
+
+function addressAfterLabel(text: string, label: RegExp): string {
+  const lines = normalizeDigits(text).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  const stop = /^(?:permanent|current)\s+address\b|^registrar\s+general\b|^identity\s+number\b/iu;
+  const index = lines.findIndex((line) => label.test(line));
+  if (index < 0) return "";
+  const first = lines[index].replace(label, "").replace(/^\s*[:\-–—|]?\s*/u, "").trim();
+  const collected = first ? [first] : [];
+  for (let cursor = index + 1; cursor < lines.length && collected.length < 4; cursor += 1) {
+    if (stop.test(lines[cursor])) break;
+    collected.push(lines[cursor]);
+  }
+  return collected.join(", ").slice(0, 500);
+}
+
+function extractFields(frontText: string, backText: string): CnicFields {
+  const date = normalizeDigits(frontText).match(/(?:DATE\s+OF\s+BIRTH|D\.?\s*O\.?\s*B\.?|BIRTH)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})/iu)?.[1] ?? "";
+  const genderValue = normalizeDigits(frontText).match(/(?:GENDER|SEX)\s*[:\-]?\s*(FEMALE|MALE|F|M)\b/iu)?.[1] ?? "";
+  const gender = /^f(?:emale)?$/iu.test(genderValue) ? "Female" : /^m(?:ale)?$/iu.test(genderValue) ? "Male" : "";
+  return {
+    cnicNumber: extractCnicNumber(frontText) ?? "",
+    fullName: valueAfterLabel(frontText, /^\s*(?:full\s+)?name\b\s*/iu),
+    fatherName: valueAfterLabel(frontText, /^\s*father(?:\s*\/\s*husband)?\s+name\b\s*/iu),
+    dateOfBirth: date,
+    gender,
+    currentAddress: addressAfterLabel(backText, /current\s+address\b/iu),
+    permanentAddress: addressAfterLabel(backText, /permanent\s+address\b/iu),
+  };
+}
+
+async function cropPortrait(frontColor: Buffer, portraitSide: "left" | "right"): Promise<Buffer> {
+  const { width = 0, height = 0 } = await sharp(frontColor).metadata();
+  if (width < 200 || height < 120) fail("CNIC_UNREADABLE", "The CNIC portrait could not be cropped. Upload a clearer front image.");
+  const cropWidth = Math.round(width * 0.33);
+  return sharp(frontColor)
+    .extract({
+      left: portraitSide === "right" ? Math.round(width * 0.63) : Math.round(width * 0.04),
+      top: Math.round(height * 0.17),
+      width: cropWidth,
+      height: Math.round(height * 0.66),
+    })
+    .resize({ width: 420, height: 560, fit: "cover" })
+    .jpeg({ quality: 88, mozjpeg: true })
+    .toBuffer();
+}
+
+function orientationFailure(first: SideClassification, second: SideClassification): CnicScraperError | undefined {
+  if ((first === "front" && second === "back") || (first === "back" && second === "front")) return undefined;
+  if (first === "front" && second === "front") return new CnicScraperError("INVALID_SIDES", "Two front sides were detected. Upload one front and one back.");
+  if (first === "back" && second === "back") return new CnicScraperError("INVALID_SIDES", "Two back sides were detected. Upload the front with the photo and identity number.");
+  if (first === "front" || second === "front") return new CnicScraperError("MISSING_SIDE", "The back side could not be identified. Upload the side showing the address details.");
+  if (first === "back" || second === "back") return new CnicScraperError("MISSING_SIDE", "The front side could not be identified. Upload the side with the photo and identity number.");
+  return new CnicScraperError("INVALID_SIDES", "The files could not be identified as the two sides of a Pakistani CNIC.");
+}
+
+export async function scanCnicFiles(files: readonly CnicInputFile[], options: CnicScanOptions = {}): Promise<CnicScanResult> {
+  const emit = options.onProgress ?? (() => undefined);
+  try {
+    emit({ step: "preparing_files", state: "started" });
+    const [firstInput, secondInput] = await getPages(files);
+    const [first, second] = await Promise.all([normalizeImage(firstInput), normalizeImage(secondInput)]);
+    emit({ step: "preparing_files", state: "completed" });
+
+    emit({ step: "checking_clarity", state: "started" });
+    const [firstSharpness, secondSharpness] = await Promise.all([
+      calculateSharpness(first.grayscale),
+      calculateSharpness(second.grayscale),
+    ]);
+    const thresholdValue = options.minSharpness ?? defaultSharpnessThreshold;
+    const threshold = Number.isFinite(thresholdValue) && thresholdValue > 0 ? thresholdValue : defaultSharpnessThreshold;
+    const blurrySides = [firstSharpness < threshold, secondSharpness < threshold];
+    if (blurrySides.some(Boolean)) {
+      fail("BLURRY_IMAGE", blurrySides.every(Boolean)
+        ? "Both CNIC sides are too blurry. Retake them in bright, even light."
+        : `${blurrySides[0] ? "The first" : "The second"} CNIC side is too blurry. Retake it in bright, even light.`);
+    }
+    emit({ step: "checking_clarity", state: "completed" });
+
+    emit({ step: "reading_sides", state: "started" });
+    const [firstRecognized, secondRecognized] = await recognizeSides(first, second);
+    const firstSide = classifyCnicSide(firstRecognized.text, firstRecognized);
+    const secondSide = classifyCnicSide(secondRecognized.text, secondRecognized);
+    const failure = orientationFailure(firstSide, secondSide);
+    if (failure) throw failure;
+    const front = firstSide === "front" ? firstRecognized : secondRecognized;
+    const back = firstSide === "back" ? firstRecognized : secondRecognized;
+    const fields = extractFields(front.text, back.text);
+    if (!fields.cnicNumber) fail("CNIC_UNREADABLE", "The 13-digit identity number could not be read. Upload a clearer front side.");
+    emit({ step: "reading_sides", state: "completed" });
+
+    emit({ step: "extracting_fields", state: "started" });
+    const portraitImage = await cropPortrait(front.color, options.portraitSide ?? "right");
+    emit({ step: "extracting_fields", state: "completed" });
+    return {
+      fields,
+      frontImage: front.color,
+      backImage: back.color,
+      portraitImage,
+      sharpness: firstSide === "front"
+        ? { front: firstSharpness, back: secondSharpness }
+        : { front: secondSharpness, back: firstSharpness },
+    };
+  } catch (error) {
+    if (error instanceof CnicScraperError) throw error;
+    throw new CnicScraperError("PROCESSING_FAILED", "The CNIC files could not be processed. Check the files and try again.");
+  }
+}
