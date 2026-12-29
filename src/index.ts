@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import sharp from "sharp";
 import jsQR from "jsqr";
-import { createWorker } from "tesseract.js";
+import Tesseract, { createWorker } from "tesseract.js";
 import { pdf } from "pdf-to-img";
 
 const require = createRequire(import.meta.url);
@@ -66,6 +66,7 @@ export type CnicScanResult = {
 type NormalizedSide = {
   color: Buffer;
   grayscale: Buffer;
+  ocrGrayscale: Buffer;
   width: number;
   height: number;
 };
@@ -178,9 +179,10 @@ async function normalizeImage(input: Buffer): Promise<NormalizedSide> {
     .withMetadata({ density: 300 })
     .toBuffer();
   const grayscale = await sharp(color).grayscale().png({ compressionLevel: 6 }).toBuffer();
+  const ocrGrayscale = await sharp(grayscale).normalize().sharpen().png({ compressionLevel: 6 }).toBuffer();
   const dimensions = await sharp(color).metadata();
   if (!dimensions.width || !dimensions.height) fail("INVALID_FILE", "This CNIC image could not be decoded.");
-  return { color, grayscale, width: dimensions.width, height: dimensions.height };
+  return { color, grayscale, ocrGrayscale, width: dimensions.width, height: dimensions.height };
 }
 
 async function getPages(files: readonly CnicInputFile[]): Promise<[Buffer, Buffer]> {
@@ -300,8 +302,12 @@ async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Pr
     cacheMethod: "none",
   });
   try {
-    const firstResult = await worker.recognize(first.grayscale);
-    const secondResult = await worker.recognize(second.grayscale);
+    await worker.setParameters({
+      tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
+      preserve_interword_spaces: "1",
+    });
+    const firstResult = await worker.recognize(first.ocrGrayscale);
+    const secondResult = await worker.recognize(second.ocrGrayscale);
     const analyzeSide = async (side: NormalizedSide, result: Awaited<ReturnType<typeof worker.recognize>>) => {
       let text = result.data.text;
       let rotateRadians = result.data.rotateRadians ?? 0;
@@ -311,14 +317,14 @@ async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Pr
       if (classifyCnicSide(text, { hasQrCode, hasRegistrarCue }) === "unknown") {
         hasQrCode = await imageHasQrCode(side.color);
         if (!hasQrCode) {
-          const rotated = await worker.recognize(side.grayscale, { rotateAuto: true });
+          const rotated = await worker.recognize(side.ocrGrayscale, { rotateAuto: true });
           const rotatedText = rotated.data.text;
           if (classifyCnicSide(rotatedText, { hasQrCode: false, hasRegistrarCue: false }) !== "unknown" || rotatedText.trim().length > text.trim().length) {
             text = rotatedText;
             rotateRadians = rotated.data.rotateRadians ?? 0;
           }
           if (classifyCnicSide(text, { hasQrCode: false, hasRegistrarCue: false }) === "unknown") {
-            hasRegistrarCue = await registrarCueFromCrop(worker, side.grayscale, rotateRadians);
+            hasRegistrarCue = await registrarCueFromCrop(worker, side.ocrGrayscale, rotateRadians);
           }
         }
       }
@@ -336,16 +342,40 @@ async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Pr
   }
 }
 
-function valueAfterLabel(text: string, label: RegExp): string {
+const nextFieldLabel = /\b(?:father(?:\s*\/\s*husband)?\s+name|full\s+name|name|gender|sex|date\s+of\s+birth|date\s+of\s+issue|date\s+of\s+expiry|identity\s+number|current\s+address|permanent\s+address|registrar\s+general)\b/iu;
+
+function trimAtNextFieldLabel(value: string): string {
+  const nextLabel = nextFieldLabel.exec(value);
+  return (nextLabel ? value.slice(0, nextLabel.index) : value)
+    .replace(/^\s*[:\-–—|]?\s*/u, "")
+    .trim();
+}
+
+function valueAfterLabel(text: string, label: RegExp, excludeBefore?: RegExp): string {
   const lines = normalizeDigits(text).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
-    if (!label.test(line)) continue;
-    const value = line.replace(label, "").replace(/^\s*[:\-–—|]?\s*/u, "").trim();
-    if (value.length > 1) return value.slice(0, 240);
-    const next = lines[index + 1]?.trim() ?? "";
-    if (next && !/^(?:name|father|gender|date|identity|current|permanent|address|registrar)\b/iu.test(next)) {
-      return next.slice(0, 240);
+    const match = label.exec(line);
+    if (!match || (excludeBefore && excludeBefore.test(line.slice(0, match.index)))) continue;
+    const candidates = [line.slice(match.index + match[0].length), lines[index + 1] ?? "", lines[index + 2] ?? ""];
+    for (const candidate of candidates) {
+      const value = trimAtNextFieldLabel(candidate);
+      if (value.length > 1) return value.slice(0, 240);
+    }
+  }
+  return "";
+}
+
+function valueMatchingAfterLabel(text: string, label: RegExp, valuePattern: RegExp): string {
+  const lines = normalizeDigits(text).split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = label.exec(lines[index]);
+    if (!match) continue;
+    const candidates = [lines[index].slice(match.index + match[0].length), lines[index + 1] ?? "", lines[index + 2] ?? ""];
+    for (const candidate of candidates) {
+      const value = trimAtNextFieldLabel(candidate);
+      const found = value.match(valuePattern);
+      if (found) return found[1] ?? found[0];
     }
   }
   return "";
@@ -366,13 +396,17 @@ function addressAfterLabel(text: string, label: RegExp): string {
 }
 
 function extractFields(frontText: string, backText: string): CnicFields {
-  const date = normalizeDigits(frontText).match(/(?:DATE\s+OF\s+BIRTH|D\.?\s*O\.?\s*B\.?|BIRTH)\s*[:\-]?\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})/iu)?.[1] ?? "";
-  const genderValue = normalizeDigits(frontText).match(/(?:GENDER|SEX)\s*[:\-]?\s*(FEMALE|MALE|F|M)\b/iu)?.[1] ?? "";
+  const date = valueMatchingAfterLabel(
+    frontText,
+    /(?:^|\b)(?:DATE\s+OF\s+BIRTH|D\.?\s*O\.?\s*B\.?|BIRTH)\b/iu,
+    /\d{1,2}[./-]\d{1,2}[./-]\d{4}/u,
+  );
+  const genderValue = valueMatchingAfterLabel(frontText, /(?:^|\b)(?:GENDER|SEX)\b/iu, /\b(FEMALE|MALE|F|M)\b/iu);
   const gender = /^f(?:emale)?$/iu.test(genderValue) ? "Female" : /^m(?:ale)?$/iu.test(genderValue) ? "Male" : "";
   return {
     cnicNumber: extractCnicNumber(frontText) ?? "",
-    fullName: valueAfterLabel(frontText, /^\s*(?:full\s+)?name\b\s*/iu),
-    fatherName: valueAfterLabel(frontText, /^\s*father(?:\s*\/\s*husband)?\s+name\b\s*/iu),
+    fullName: valueAfterLabel(frontText, /(?:^|\b)(?:full\s+)?name\b/iu, /\b(?:father|husband)\s*$/iu),
+    fatherName: valueAfterLabel(frontText, /(?:^|\b)father(?:\s*\/\s*husband)?\s+name\b/iu),
     dateOfBirth: date,
     gender,
     currentAddress: addressAfterLabel(backText, /current\s+address\b/iu),
