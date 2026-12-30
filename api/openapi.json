@@ -1,0 +1,80 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Coding Moves CNIC Scraper API",
+    "version": "0.1.0",
+    "description": "Local OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity."
+  },
+  "servers": [{ "url": "https://cnic-scraper.codingmoves.com" }],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "healthCheck",
+        "summary": "Check service readiness",
+        "responses": { "200": { "description": "Service is ready", "content": { "application/json": { "schema": { "type": "object", "properties": { "status": { "const": "ok" } }, "required": ["status"] } } } } }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiDocument",
+        "summary": "Get this API specification",
+        "responses": { "200": { "description": "OpenAPI 3.1 document", "content": { "application/json": { "schema": { "type": "object" } } } } }
+      }
+    },
+    "/v1/verify": {
+      "post": {
+        "operationId": "verifyCnicDocument",
+        "summary": "Extract fields from one CNIC document upload",
+        "description": "Send either a two-page PDF in `pdf`, or both images in `front` and `back`. Requests are processed in memory and are not saved by the application. Public requests are rate limited.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "oneOf": [
+                  { "type": "object", "properties": { "pdf": { "type": "string", "format": "binary" } }, "required": ["pdf"], "additionalProperties": false },
+                  { "type": "object", "properties": { "front": { "type": "string", "format": "binary" }, "back": { "type": "string", "format": "binary" } }, "required": ["front", "back"], "additionalProperties": false }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Extracted fields", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CnicResult" } } } },
+          "400": { "description": "Invalid file combination or missing side", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "413": { "description": "Upload exceeds the size limit", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "422": { "description": "Image clarity or OCR checks failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "429": { "description": "Rate limit reached", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "500": { "description": "Document processing failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
+          "503": { "description": "The container is starting or unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "CnicResult": {
+        "type": "object",
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "cnicNumber": { "type": "string", "pattern": "^\\d{5}-\\d{7}-\\d$", "description": "Formatted identity identifier. Keep as a string to preserve leading zeroes." },
+          "cnicNumberDigits": { "type": "string", "pattern": "^\\d{13}$" },
+          "fullName": { "type": ["string", "null"] },
+          "fatherName": { "type": ["string", "null"] },
+          "dateOfBirth": { "type": ["string", "null"], "format": "date" },
+          "gender": { "type": ["string", "null"], "enum": ["male", "female", null] },
+          "currentAddress": { "type": ["string", "null"], "description": "English OCR only; Urdu-only text may be null." },
+          "permanentAddress": { "type": ["string", "null"], "description": "English OCR only; Urdu-only text may be null." },
+          "portraitImage": { "type": ["object", "null"], "properties": { "mimeType": { "const": "image/jpeg" }, "base64": { "type": "string", "contentEncoding": "base64" } }, "required": ["mimeType", "base64"] },
+          "sharpness": { "type": "object", "properties": { "front": { "type": "number" }, "back": { "type": "number" } }, "required": ["front", "back"] }
+        },
+        "required": ["schemaVersion", "cnicNumber", "cnicNumberDigits", "fullName", "fatherName", "dateOfBirth", "gender", "currentAddress", "permanentAddress", "portraitImage", "sharpness"]
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": { "error": { "type": "object", "properties": { "code": { "type": "string" }, "message": { "type": "string" } }, "required": ["code", "message"] } },
+        "required": ["error"]
+      }
+    }
+  }
+}
