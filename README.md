@@ -1,32 +1,75 @@
 # CNIC Scraper
 
-A reusable, server-side TypeScript module for reading the front and back of a Pakistani CNIC from either two images or one two-page PDF. It normalizes the files, checks image clarity, classifies the two sides, extracts supported English fields, and returns a cropped portrait buffer.
+An open-source Node.js and TypeScript OCR library plus a small HTTP API for reading supported text from Pakistani CNIC images and two-page PDFs. The API returns typed JSON and does not need an API key.
 
-This folder contains document processing only. It does not connect to a database, save files, issue a profile badge, call NADRA, or perform biometric matching. Each project can connect the returned result to its own private storage and duplicate-check flow.
+CNIC Scraper reads document text. It does **not** contact NADRA, establish that a card is authentic, perform biometric matching, or prove who uploaded it.
 
-## Requirements
+## What is in this repository
 
-- Node.js 20.9 or newer
-- A Node.js server environment; do not import this package into browser code
+- `src/`: reusable TypeScript library using Sharp, `pdf-to-img`, and Tesseract.js.
+- `api/server.mjs`: Express and Multer JSON API used locally and in the container.
+- `api/worker.mjs`: Cloudflare Worker gateway for browser-origin checks, request limits, and forwarding to the Node container.
+- `api/openapi.json`: OpenAPI 3.1 specification.
+- `Dockerfile` and `wrangler.jsonc`: Cloudflare Containers deployment.
+- `CONTRIBUTING.md`, `SECURITY.md`, and `LICENSE`: project policies and MIT license.
 
-## Build
+## Public HTTP API
+
+The planned public endpoint is `https://cnic-scraper.codingmoves.com`. It accepts one `multipart/form-data` request and returns the result in the same HTTP response. There is no webhook because a webhook is not useful for a user waiting on one upload; callbacks would require extra signature, retry, and storage rules.
+
+The endpoint is available once the Cloudflare deployment and custom domain are enabled. Until then, use the local API or install the library below.
+
+### Upload two images
 
 ```sh
-npm install
-npm run build
+curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
+  -F "front=@front.jpg" \
+  -F "back=@back.jpg"
 ```
 
-The package is not published to npm yet. Until a release is published, use it from another project with the local folder or GitHub repository.
-
-## Use from another local project
-
-From the other project, install this folder by path. Adjust the relative path for your workspace:
+### Upload one two-page PDF
 
 ```sh
-npm install file:../cnic-scraper
+curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
+  -F "pdf=@cnic-two-pages.pdf"
 ```
 
-Then call the scraper from a server route or other trusted server code. Use `serializeCnicResult()` when the caller needs a JSON-safe response:
+- One PDF, maximum 15 MB, exactly two pages; or one front and one back image, maximum 10 MB each.
+- JPG, PNG, WebP, TIFF, and BMP images are accepted by the scanner.
+- `GET /healthz` reports service readiness. `GET /openapi.json` returns the API schema.
+- Browser CORS is public and does not permit credentials or cookies; server-side clients can call the endpoint directly.
+- Public requests have an approximate limit of 10 verification calls per minute per source IP. This is an abuse guard, not an authentication or billing boundary.
+- The API returns a JSON error object with an HTTP status for invalid, blurry, missing-side, or unreadable uploads.
+
+The JSON response includes:
+
+```json
+{
+  "schemaVersion": 1,
+  "cnicNumber": "00000-0000000-0",
+  "cnicNumberDigits": "0000000000000",
+  "fullName": "Example Person",
+  "fatherName": null,
+  "dateOfBirth": "2000-01-31",
+  "gender": "female",
+  "currentAddress": null,
+  "permanentAddress": null,
+  "portraitImage": { "mimeType": "image/jpeg", "base64": "..." },
+  "sharpness": { "front": 120.5, "back": 98.25 }
+}
+```
+
+CNIC numbers stay strings so leading zeroes are preserved. Dates use ISO `YYYY-MM-DD`; unreadable or unavailable optional fields are `null`. English OCR is supported; addresses printed only in Urdu may not be extracted. The portrait is a cropped JPEG encoded as base64.
+
+## Use the library in your own backend
+
+Requires Node.js 20.9 or newer. Install from GitHub:
+
+```sh
+npm install git+https://github.com/Coding-Moves/cnic-scraper.git
+```
+
+Then call it from trusted server code:
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -37,87 +80,44 @@ const result = await scanCnicFiles([
   { name: "back.jpg", buffer: await readFile(backPath) },
 ]);
 
-// Keep this data server-side and return it from your own authenticated API.
-res.json(serializeCnicResult(result));
+return Response.json(serializeCnicResult(result));
 ```
 
-The JSON serializer returns typed strings, nullable fields, an ISO `YYYY-MM-DD` birth date, a `male`/`female` gender value, and the cropped portrait as base64 JPEG. The CNIC is a string (formatted and digits-only), not a JSON number: it is an identifier, and a numeric type can remove leading zeroes. Full front and back images are not included in the JSON object.
+Never import this package into browser code. Keep files and results on the server, enforce your own authentication and access controls, and avoid logging OCR text or CNIC identifiers.
 
-The response shape is:
-
-```json
-{
-  "schemaVersion": 1,
-  "cnicNumber": "00000-0000000-0",
-  "cnicNumberDigits": "0000000000000",
-  "fullName": "Example Person",
-  "fatherName": null,
-  "dateOfBirth": "2006-03-11",
-  "gender": "female",
-  "currentAddress": null,
-  "permanentAddress": null,
-  "portraitImage": { "mimeType": "image/jpeg", "base64": "..." },
-  "sharpness": { "front": 120.5, "back": 98.25 }
-}
-```
-
-For a PDF, pass one file instead:
-
-```ts
-const result = await scanCnicFiles([
-  { name: "cnic.pdf", buffer: await readFile(pdfPath) },
-]);
-```
-
-After the repository is available to your app, the same call works with the GitHub package source:
+## Run locally
 
 ```sh
-npm install git+https://github.com/Coding-Moves/cnic-scraper.git
-```
-
-You can receive processing updates without exposing OCR text:
-
-```ts
-const result = await scanCnicFiles(files, {
-  portraitSide: "right", // default for the supported CNIC layout
-  onProgress: (event) => {
-    console.info(event.step, event.state);
-  },
-});
-```
-
-## What it checks
-
-1. Accepts exactly two supported images, or one PDF with exactly two pages.
-2. Normalizes image pages to PNG and grayscale buffers, then checks sharpness.
-3. Uses Tesseract.js OCR to find the front-side CNIC number and labels.
-4. Recognizes a back through address or registrar labels, QR-code presence, or a focused “Registrar General” crop when OCR cannot classify it.
-5. Retries automatic orientation detection only for sides that remain unknown.
-6. Returns extracted fields plus normalized front/back buffers and a portrait crop.
-
-The portrait crop defaults to the right side of the front, matching the CNIC layout supported here. Set `portraitSide: "left"` for a card layout with the photo on the left.
-
-The QR detector uses only whether a QR code exists. The decoded payload is discarded and is not returned or logged.
-
-## Returned fields
-
-`fields` contains `cnicNumber`, `fullName`, `fatherName`, `dateOfBirth`, `gender`, `currentAddress`, and `permanentAddress`. English OCR is used for extraction; Urdu address transcription is not included yet, so address fields on Urdu-only cards can be empty.
-
-## Errors
-
-`scanCnicFiles()` throws `CnicScraperError`. Check its `code` property for `MISSING_SIDE`, `BLURRY_IMAGE`, `INVALID_SIDES`, `CNIC_UNREADABLE`, `INVALID_FILE`, or `PROCESSING_FAILED`. Do not include the uploaded image, OCR text, or CNIC number in application logs.
-
-## Duplicate checks and profile badges
-
-Those are application concerns. A consuming project should calculate a keyed fingerprint of the normalized CNIC number, enforce uniqueness in its own database, store the images privately, and issue a badge only after the surrounding product flow succeeds. A readable card and a matching format do not establish official government authenticity.
-
-## Coding Moves page
-
-Project overview: <https://codingmoves.com/lab/cnic-scraper/>
-
-## Development checks
-
-```sh
+npm ci
 npm run typecheck
 npm test
+npm run start:api
 ```
+
+The API listens on `http://localhost:8080`. For local browser development, the API allows requests from `http://localhost:3000` and `http://127.0.0.1:3000`.
+
+## Privacy and use limits
+
+The hosted API processes uploads in memory. The application does not save document files or extracted fields to a database or object store and does not intentionally log request bodies, OCR text, CNIC numbers, or image contents. It clears input and returned image buffers after preparing the response where the runtime permits. Cloudflare still processes connection and security metadata needed to run and protect the service.
+
+Ask for permission before uploading another person's identity document. OCR can misread data. Do not use this tool as the sole basis for account, housing, eligibility, or financial decisions.
+
+## Cloudflare deployment
+
+The API uses a Cloudflare Worker gateway and a singleton Cloudflare Container running standard Node.js. The container disables outbound Internet access, and the route is configured as `cnic-scraper.codingmoves.com`.
+
+Cloudflare Containers currently require the Workers Paid plan. Cloudflare lists that plan at USD $5/month, with included container usage and additional usage-based charges after the included allowances. Check the [current Cloudflare Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/) before enabling it; this repository does not change your plan or deploy by itself.
+
+To enable automated deployment:
+
+1. Confirm that the `codingmoves.com` zone is active in the intended Cloudflare account and the Workers Paid plan is enabled.
+2. In the `Coding-Moves/cnic-scraper` repository, add GitHub Actions secrets named `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The token needs only the Cloudflare permissions required to build and deploy this Worker and its Container.
+3. Push or merge an approved change to `main`. CI typechecks, tests, builds the Docker image, validates the Wrangler deployment, then deploys when both secrets exist.
+4. Set the website build variable `NEXT_PUBLIC_CNIC_SCRAPER_API_URL` to `https://cnic-scraper.codingmoves.com` so the browser demo can call the API.
+5. Check `GET /healthz`, `GET /openapi.json`, the website demo, and Cloudflare logs using synthetic or consented test documents.
+
+If those GitHub secrets are not present, CI reports a notice and skips deployment. Do not put Cloudflare tokens in source files or pull request comments.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Tests and screenshots must use synthetic data. Never add a real CNIC image, number, address, or OCR output to this repository.
