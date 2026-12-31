@@ -111,12 +111,12 @@ Cloudflare Containers currently require the Workers Paid plan. Cloudflare lists 
 To enable automated deployment:
 
 1. Confirm that the `codingmoves.com` zone is active in the intended Cloudflare account and the Workers Paid plan is enabled.
-2. In the `Coding-Moves/cnic-scraper` repository, add GitHub Actions secrets named `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`. The token needs only the Cloudflare permissions required to build and deploy this Worker and its Container.
-3. Push or merge an approved change to `main`. CI typechecks, tests, builds the Docker image, validates the Wrangler deployment, then deploys when both secrets exist.
+2. In the `Coding-Moves` organization, add the GitHub Actions secret `CLOUDFLARE_API_TOKEN` and Actions variable `CLOUDFLARE_ACCOUNT_ID`. Give both access to public repositories so this public repository can use them. The token needs only the Cloudflare permissions required to build and deploy this Worker and its Container.
+3. Push or merge an approved change to `main`. CI typechecks, tests, builds the Docker image, and validates the Wrangler deployment. After those checks pass, a push to `main` deploys the Worker and Container automatically. The workflow fails with a clear error if either organization setting is missing or unavailable.
 4. Merge the website change after the API is live; its Cloudflare deployment build points the browser demo at `https://cnic-scraper.codingmoves.com`.
 5. Check `GET /healthz`, `GET /openapi.json`, the website demo, and Cloudflare logs using synthetic or consented test documents.
 
-If those GitHub secrets are not present, CI reports a notice and skips deployment. Do not put Cloudflare tokens in source files or pull request comments.
+Do not put Cloudflare tokens in source files or pull request comments.
 
 ## Contributing
 
