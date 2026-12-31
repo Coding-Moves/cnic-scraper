@@ -3,6 +3,7 @@ import { once } from "node:events";
 import test from "node:test";
 import { CnicScraperError } from "../dist/index.js";
 import { createApp } from "../api/server.mjs";
+import vercelApp from "../index.js";
 
 async function withServer(app, run) {
   const server = app.listen(0, "127.0.0.1");
@@ -32,6 +33,12 @@ test("health and OpenAPI endpoints are available without caching", async () => {
     const spec = await fetch(`${base}/openapi.json`);
     assert.equal(spec.status, 200);
     assert.equal((await spec.json()).openapi, "3.1.0");
+  });
+
+  await withServer(vercelApp, async (base) => {
+    const health = await fetch(`${base}/healthz`);
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: "ok" });
   });
 });
 
@@ -98,6 +105,40 @@ test("maps OCR validation failures to a safe 422 JSON error", async () => {
     assert.equal(response.status, 422);
     assert.deepEqual((await response.json()).error, { code: "BLURRY_IMAGE", message: "The front image is too blurry." });
     assert.equal(response.headers.get("cache-control"), "no-store, max-age=0");
+  });
+});
+
+test("limits each verification client to ten requests per minute per instance", async () => {
+  const app = createApp({
+    scan: async () => ({ frontImage: Buffer.alloc(0), backImage: Buffer.alloc(0), portraitImage: Buffer.alloc(0) }),
+    serialize: () => ({ schemaVersion: 1 }),
+    rateLimitOptions: { limit: 1, windowMs: 60_000, now: () => 1_000 },
+  });
+
+  await withServer(app, async (base) => {
+    const first = await fetch(`${base}/v1/verify`, { method: "POST", body: imageForm() });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get("ratelimit-remaining"), "0");
+
+    const second = await fetch(`${base}/v1/verify`, { method: "POST", body: imageForm() });
+    assert.equal(second.status, 429);
+    assert.deepEqual((await second.json()).error, {
+      code: "RATE_LIMITED",
+      message: "Too many verification requests. Wait a minute and try again.",
+    });
+  });
+});
+
+test("rejects a PDF that exceeds the Vercel-safe upload limit", async () => {
+  await withServer(createApp(), async (base) => {
+    const body = new FormData();
+    body.append("pdf", new Blob([new Uint8Array(4 * 1024 * 1024 + 1)]), "large.pdf");
+    const response = await fetch(`${base}/v1/verify`, { method: "POST", body });
+    assert.equal(response.status, 413);
+    assert.deepEqual((await response.json()).error, {
+      code: "INVALID_FILE",
+      message: "A file exceeded the allowed upload size.",
+    });
   });
 });
 

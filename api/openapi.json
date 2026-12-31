@@ -3,7 +3,7 @@
   "info": {
     "title": "Coding Moves CNIC Scraper API",
     "version": "0.1.0",
-    "description": "Local OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity."
+    "description": "OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity."
   },
   "servers": [{ "url": "https://cnic-scraper.codingmoves.com" }],
   "paths": {
@@ -25,7 +25,7 @@
       "post": {
         "operationId": "verifyCnicDocument",
         "summary": "Extract fields from one CNIC document upload",
-        "description": "Send either a two-page PDF in `pdf`, or both images in `front` and `back`. Requests are processed in memory and are not saved by the application. Public requests are rate limited.",
+        "description": "Send either a two-page PDF up to 4 MB in `pdf`, or both images up to 2 MB each in `front` and `back`. Requests are processed in memory and are not saved by the application. Public requests have a best-effort per-instance rate limit.",
         "requestBody": {
           "required": true,
           "content": {
@@ -45,8 +45,7 @@
           "413": { "description": "Upload exceeds the size limit", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
           "422": { "description": "Image clarity or OCR checks failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
           "429": { "description": "Rate limit reached", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
-          "500": { "description": "Document processing failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
-          "503": { "description": "The container is starting or unavailable", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
+          "500": { "description": "Document processing failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } }
         }
       }
     }

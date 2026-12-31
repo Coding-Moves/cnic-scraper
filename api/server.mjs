@@ -5,8 +5,8 @@ import express from "express";
 import multer from "multer";
 import { CnicScraperError, scanCnicFiles, serializeCnicResult } from "../dist/index.js";
 
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
-const MAX_PDF_BYTES = 15 * 1024 * 1024;
+const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_PDF_BYTES = 4 * 1024 * 1024;
 const OPENAPI = JSON.parse(readFileSync(new URL("./openapi.json", import.meta.url), "utf8"));
 
 const upload = multer({
@@ -35,7 +35,7 @@ function inputsFromFiles(files) {
       throw new CnicScraperError("INVALID_SIDES", "Upload one two-page PDF or one front and one back image.");
     }
     if (pdfs[0].size > MAX_PDF_BYTES) {
-      throw new CnicScraperError("INVALID_FILE", "The CNIC PDF must be 15 MB or smaller.");
+      throw new CnicScraperError("INVALID_FILE", "The CNIC PDF must be 4 MB or smaller.");
     }
     return [{ name: pdfs[0].originalname, mimeType: pdfs[0].mimetype, buffer: pdfs[0].buffer }];
   }
@@ -53,7 +53,7 @@ function inputsFromFiles(files) {
     throw new CnicScraperError("INVALID_SIDES", "Upload exactly one front image and one back image.");
   }
   if (fronts[0].size > MAX_IMAGE_BYTES || backs[0].size > MAX_IMAGE_BYTES) {
-    throw new CnicScraperError("INVALID_FILE", "Each CNIC image must be 10 MB or smaller.");
+    throw new CnicScraperError("INVALID_FILE", "Each CNIC image must be 2 MB or smaller.");
   }
   return [fronts[0], backs[0]].map((file) => ({
     name: file.originalname,
@@ -76,9 +76,33 @@ function errorFromMulter(error) {
   return { status: 400, code: "INVALID_SIDES", message: "Upload one PDF or exactly one front and one back image." };
 }
 
-export function createApp({ scan = scanCnicFiles, serialize = serializeCnicResult } = {}) {
+function createRateLimiter({ limit = 10, windowMs = 60_000, now = Date.now } = {}) {
+  const requestsByIp = new Map();
+  return (request, response, next) => {
+    const timestamp = now();
+    const clientIp = request.ip || request.socket.remoteAddress || "unknown";
+    let window = requestsByIp.get(clientIp);
+    if (!window || timestamp >= window.resetAt) window = { count: 0, resetAt: timestamp + windowMs };
+    window.count += 1;
+    requestsByIp.delete(clientIp);
+    requestsByIp.set(clientIp, window);
+    if (requestsByIp.size > 5_000) requestsByIp.delete(requestsByIp.keys().next().value);
+
+    response.set("RateLimit-Limit", String(limit));
+    response.set("RateLimit-Remaining", String(Math.max(0, limit - window.count)));
+    response.set("RateLimit-Reset", String(Math.ceil(window.resetAt / 1000)));
+    if (window.count > limit) {
+      return sendError(response, 429, "RATE_LIMITED", "Too many verification requests. Wait a minute and try again.");
+    }
+    return next();
+  };
+}
+
+export function createApp({ scan = scanCnicFiles, serialize = serializeCnicResult, rateLimitOptions } = {}) {
   const app = express();
   app.disable("x-powered-by");
+  app.set("trust proxy", 1);
+  const rateLimit = createRateLimiter(rateLimitOptions);
   app.use((request, response, next) => {
     if (request.get("origin")) {
       response.set("Access-Control-Allow-Origin", "*");
@@ -100,7 +124,7 @@ export function createApp({ scan = scanCnicFiles, serialize = serializeCnicResul
     response.json(OPENAPI);
   });
 
-  app.post("/v1/verify", upload.fields([
+  app.post("/v1/verify", rateLimit, upload.fields([
     { name: "pdf", maxCount: 1 },
     { name: "front", maxCount: 1 },
     { name: "back", maxCount: 1 },
