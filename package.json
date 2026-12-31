@@ -21,10 +21,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test",
-    "start:api": "node api/server.mjs",
-    "cf:types": "wrangler types",
-    "cf:deploy:dry-run": "wrangler deploy --dry-run",
-    "cf:deploy": "wrangler deploy"
+    "start:api": "node api/server.mjs"
   },
   "engines": {
     "node": ">=20.9.0"
@@ -41,7 +38,6 @@
   },
   "devDependencies": {
     "@types/node": "^20.19.0",
-    "typescript": "^5.9.3",
-    "wrangler": "^4.177.0"
+    "typescript": "^5.9.3"
   }
 }

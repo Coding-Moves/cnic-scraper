@@ -1,65 +1,32 @@
 # CNIC Scraper
 
-An open-source Node.js and TypeScript OCR library plus a small HTTP API for reading supported text from Pakistani CNIC images and two-page PDFs. The API returns typed JSON and does not need an API key.
+An open-source Node.js and TypeScript OCR library with an Express API for reading text from Pakistani CNIC images and two-page PDFs. It returns structured JSON and does not need an API key.
 
-CNIC Scraper reads document text. It does **not** contact NADRA, establish that a card is authentic, perform biometric matching, or prove who uploaded it.
+CNIC Scraper reads document text. It does **not** contact NADRA, confirm that a card is authentic, perform biometric matching, or prove who uploaded it.
 
-## What is in this repository
+## Hosted API
 
-- `src/`: reusable TypeScript library using Sharp, `pdf-to-img`, and Tesseract.js.
-- `api/server.mjs`: Express and Multer JSON API used locally and in the container.
-- `api/worker.mjs`: Cloudflare Worker gateway for browser-origin checks, request limits, and forwarding to the Node container.
-- `api/openapi.json`: OpenAPI 3.1 specification.
-- `Dockerfile` and `wrangler.jsonc`: Cloudflare Containers deployment.
-- `CONTRIBUTING.md`, `SECURITY.md`, and `LICENSE`: project policies and MIT license.
-
-## Public HTTP API
-
-The planned public endpoint is `https://cnic-scraper.codingmoves.com`. It accepts one `multipart/form-data` request and returns the result in the same HTTP response. There is no webhook because a webhook is not useful for a user waiting on one upload; callbacks would require extra signature, retry, and storage rules.
-
-The endpoint is available once the Cloudflare deployment and custom domain are enabled. Until then, use the local API or install the library below.
-
-### Upload two images
+The planned endpoint is `https://cnic-scraper.codingmoves.com`. It becomes available after the Vercel project is deployed and its custom domain is connected.
 
 ```sh
+# Two images
 curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
   -F "front=@front.jpg" \
   -F "back=@back.jpg"
-```
 
-### Upload one two-page PDF
-
-```sh
+# One two-page PDF
 curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
   -F "pdf=@cnic-two-pages.pdf"
 ```
 
-- One PDF, maximum 15 MB, exactly two pages; or one front and one back image, maximum 10 MB each.
-- JPG, PNG, WebP, TIFF, and BMP images are accepted by the scanner.
+- Send either one two-page PDF up to 4 MiB, or one front and one back image up to 2 MiB each. These limits keep a multipart upload below Vercel's request-size ceiling on the current no-cost setup.
+- JPG, PNG, WebP, TIFF, and BMP images are supported by the OCR library.
 - `GET /healthz` reports service readiness. `GET /openapi.json` returns the API schema.
-- Browser CORS is public and does not permit credentials or cookies; server-side clients can call the endpoint directly.
-- Public requests have an approximate limit of 10 verification calls per minute per source IP. This is an abuse guard, not an authentication or billing boundary.
-- The API returns a JSON error object with an HTTP status for invalid, blurry, missing-side, or unreadable uploads.
+- Browser CORS is public and does not allow credentials or cookies. Server-side clients can call the API directly.
+- A best-effort limit allows 10 verification requests per minute per IP address in each active serverless instance. It is an abuse guard, not authentication or billing enforcement.
+- CNIC numbers are returned as strings so leading zeroes remain intact. Dates use ISO `YYYY-MM-DD`; fields that OCR cannot read are `null`. Urdu-only addresses may not be extracted.
 
-The JSON response includes:
-
-```json
-{
-  "schemaVersion": 1,
-  "cnicNumber": "00000-0000000-0",
-  "cnicNumberDigits": "0000000000000",
-  "fullName": "Example Person",
-  "fatherName": null,
-  "dateOfBirth": "2000-01-31",
-  "gender": "female",
-  "currentAddress": null,
-  "permanentAddress": null,
-  "portraitImage": { "mimeType": "image/jpeg", "base64": "..." },
-  "sharpness": { "front": 120.5, "back": 98.25 }
-}
-```
-
-CNIC numbers stay strings so leading zeroes are preserved. Dates use ISO `YYYY-MM-DD`; unreadable or unavailable optional fields are `null`. English OCR is supported; addresses printed only in Urdu may not be extracted. The portrait is a cropped JPEG encoded as base64.
+The response contains `schemaVersion`, `cnicNumber`, `cnicNumberDigits`, `fullName`, `fatherName`, `dateOfBirth`, `gender`, `currentAddress`, `permanentAddress`, `portraitImage`, and front/back sharpness scores. The portrait is a cropped JPEG encoded as base64.
 
 ## Use the library in your own backend
 
@@ -68,8 +35,6 @@ Requires Node.js 20.9 or newer. Install from GitHub:
 ```sh
 npm install git+https://github.com/Coding-Moves/cnic-scraper.git
 ```
-
-Then call it from trusted server code:
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -83,7 +48,7 @@ const result = await scanCnicFiles([
 return Response.json(serializeCnicResult(result));
 ```
 
-Never import this package into browser code. Keep files and results on the server, enforce your own authentication and access controls, and avoid logging OCR text or CNIC identifiers.
+Never import this package into browser code. Keep documents and results on a trusted server, enforce your own access controls, and avoid logging OCR text or CNIC identifiers. The library accepts larger files than the hosted endpoint; apps using the hosted endpoint must stay within the limits above.
 
 ## Run locally
 
@@ -94,30 +59,27 @@ npm test
 npm run start:api
 ```
 
-The API listens on `http://localhost:8080`. For local browser development, the API allows requests from `http://localhost:3000` and `http://127.0.0.1:3000`.
+The API listens on `http://localhost:8080`.
+
+## Deployment
+
+The HTTP API runs as a Node.js Express function on Vercel. The root `index.js` exports the Express app, and Vercel's Git integration can create preview deployments for pull requests and production deployments from the configured production branch. No GitHub Actions deployment token is needed.
+
+To connect it:
+
+1. Import `Coding-Moves/cnic-scraper` as a Vercel project with the repository root as the project root.
+2. Keep pull request previews enabled so changes can be checked before merging. Use `/healthz`, `/openapi.json`, and synthetic files under the upload limits for checks.
+3. After the production deployment is ready, add `cnic-scraper.codingmoves.com` in the Vercel project's Domains settings.
+4. In Cloudflare DNS, create the CNAME record with the exact target Vercel displays. Leave the record DNS-only until Vercel verifies it. The main website can remain hosted on Cloudflare.
+
+The signed-in Vercel account is currently on Hobby. Check Vercel's current plan terms before using that account to run a public Coding Moves production service; this project does not upgrade a plan or incur charges. The public endpoint is not ready until the Vercel project and DNS record are configured.
 
 ## Privacy and use limits
 
-The hosted API processes uploads in memory. The application does not save document files or extracted fields to a database or object store and does not intentionally log request bodies, OCR text, CNIC numbers, or image contents. It clears input and returned image buffers after preparing the response where the runtime permits. Cloudflare still processes connection and security metadata needed to run and protect the service.
+The API processes uploads in memory and does not save documents or extracted fields to a database or object store. It avoids logging OCR text, CNIC numbers, or image contents and clears input and processed image buffers after preparing a response where the runtime permits. Vercel and Cloudflare still process network and security metadata needed to run the service.
 
-Ask for permission before uploading another person's identity document. OCR can misread data. Do not use this tool as the sole basis for account, housing, eligibility, or financial decisions.
-
-## Cloudflare deployment
-
-The API uses a Cloudflare Worker gateway and a singleton Cloudflare Container running standard Node.js. The container disables outbound Internet access, and the route is configured as `cnic-scraper.codingmoves.com`.
-
-Cloudflare Containers currently require the Workers Paid plan. Cloudflare lists that plan at USD $5/month, with included container usage and additional usage-based charges after the included allowances. Check the [current Cloudflare Containers pricing](https://developers.cloudflare.com/containers/platform/pricing/) before enabling it; this repository does not change your plan or deploy by itself.
-
-To enable automated deployment:
-
-1. Confirm that the `codingmoves.com` zone is active in the intended Cloudflare account and the Workers Paid plan is enabled.
-2. In the `Coding-Moves` organization, add the GitHub Actions secret `CLOUDFLARE_API_TOKEN` and Actions variable `CLOUDFLARE_ACCOUNT_ID`. Give both access to public repositories so this public repository can use them. The token needs only the Cloudflare permissions required to build and deploy this Worker and its Container.
-3. Push or merge an approved change to `main`. CI typechecks, tests, builds the Docker image, and validates the Wrangler deployment. After those checks pass, a push to `main` deploys the Worker and Container automatically. The workflow fails with a clear error if either organization setting is missing or unavailable.
-4. Merge the website change after the API is live; its Cloudflare deployment build points the browser demo at `https://cnic-scraper.codingmoves.com`.
-5. Check `GET /healthz`, `GET /openapi.json`, the website demo, and Cloudflare logs using synthetic or consented test documents.
-
-Do not put Cloudflare tokens in source files or pull request comments.
+Ask permission before uploading another person's identity document. OCR can make mistakes. Do not use this tool as the sole basis for account, housing, eligibility, or financial decisions.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Tests and screenshots must use synthetic data. Never add a real CNIC image, number, address, or OCR output to this repository.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Use synthetic data in tests and screenshots. Never add a real CNIC image, number, address, or OCR output to this repository.
