@@ -101,8 +101,8 @@
           "fatherName": { "type": ["string", "null"] },
           "dateOfBirth": { "type": ["string", "null"], "format": "date" },
           "gender": { "type": ["string", "null"], "enum": ["male", "female", null] },
-          "currentAddress": { "type": ["string", "null"], "description": "Extracted current address (English or best-effort Urdu on Smart CNICs)." },
-          "permanentAddress": { "type": ["string", "null"], "description": "Extracted permanent address (English or best-effort Urdu on Smart CNICs)." },
+          "currentAddress": { "type": ["string", "null"], "description": "English OCR only; Urdu-only text may be null." },
+          "permanentAddress": { "type": ["string", "null"], "description": "English OCR only; Urdu-only text may be null." },
           "portraitImage": { "type": ["object", "null"], "properties": { "mimeType": { "const": "image/jpeg" }, "base64": { "type": "string", "contentEncoding": "base64" } }, "required": ["mimeType", "base64"] },
           "sharpness": { "type": "object", "properties": { "front": { "type": "number" }, "back": { "type": "number" } }, "required": ["front", "back"] }
         },
