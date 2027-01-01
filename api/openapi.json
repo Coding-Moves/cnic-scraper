@@ -43,8 +43,9 @@
             "name": "Accept",
             "in": "header",
             "required": false,
-            "description": "Use `application/x-ndjson` to stream scan progress and the final result. Omit it for the standard JSON response.",
-            "schema": { "type": "string", "enum": ["application/json", "application/x-ndjson"] }
+            "description": "Use `application/x-ndjson` to stream scan progress and the final result. Media types are case-insensitive, and quality values are honored when both JSON and NDJSON are accepted. Omit it for the standard JSON response.",
+            "schema": { "type": "string" },
+            "example": "application/x-ndjson"
           }
         ],
         "requestBody": {

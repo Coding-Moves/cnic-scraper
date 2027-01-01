@@ -59,7 +59,7 @@ test("streams real scan progress and the result as newline-delimited JSON", asyn
   await withServer(app, async (base) => {
     const response = await fetch(`${base}/v1/verify`, {
       method: "POST",
-      headers: { Accept: "application/x-ndjson" },
+      headers: { Accept: "Application/X-NDJSON; q=0.8" },
       body: imageForm(),
     });
     assert.equal(response.status, 200);
@@ -70,6 +70,32 @@ test("streams real scan progress and the result as newline-delimited JSON", asyn
       { type: "progress", step: "preparing_files", state: "completed" },
       { type: "result", result: { schemaVersion: 1, cnicNumber: "00000-0000000-0" } },
     ]);
+  });
+});
+
+test("prefers JSON when Accept quality values reject or deprioritize progress streams", async () => {
+  const app = createApp({
+    scan: async () => ({
+      frontImage: Buffer.alloc(0),
+      backImage: Buffer.alloc(0),
+      portraitImage: Buffer.alloc(0),
+    }),
+    serialize: () => ({ schemaVersion: 1 }),
+  });
+
+  await withServer(app, async (base) => {
+    for (const accept of [
+      "application/x-ndjson;q=0, application/json;q=1",
+      "application/x-ndjson;q=0.5, application/json;q=1",
+    ]) {
+      const response = await fetch(`${base}/v1/verify`, {
+        method: "POST",
+        headers: { Accept: accept },
+        body: imageForm(),
+      });
+      assert.match(response.headers.get("content-type"), /application\/json/u);
+      assert.deepEqual(await response.json(), { schemaVersion: 1 });
+    }
   });
 });
 

@@ -26,9 +26,7 @@ function sendError(response, status, code, message) {
 }
 
 function wantsProgressStream(request) {
-  return request.get("accept")
-    ?.split(",")
-    .some((value) => value.split(";")[0].trim() === "application/x-ndjson") ?? false;
+  return request.accepts(["application/json", "application/x-ndjson"]) === "application/x-ndjson";
 }
 
 function inputsFromFiles(files) {
