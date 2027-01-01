@@ -98,8 +98,12 @@ function createRateLimiter({ limit = 10, windowMs = 60_000, now = Date.now } = {
   };
 }
 
-export function createApp({ scan = scanCnicFiles, serialize = serializeCnicResult, rateLimitOptions } = {}) {
-  const app = express();
+export function createApp({
+  app = express(),
+  scan = scanCnicFiles,
+  serialize = serializeCnicResult,
+  rateLimitOptions,
+} = {}) {
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   const rateLimit = createRateLimiter(rateLimitOptions);
