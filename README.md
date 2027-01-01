@@ -1,32 +1,40 @@
 # CNIC Scraper
 
-A reusable, server-side TypeScript module for reading the front and back of a Pakistani CNIC from either two images or one two-page PDF. It normalizes the files, checks image clarity, classifies the two sides, extracts supported English fields, and returns a cropped portrait buffer.
+An open-source Node.js and TypeScript OCR library with an Express API for reading text from Pakistani CNIC images and two-page PDFs. It returns structured JSON and does not need an API key.
 
-This folder contains document processing only. It does not connect to a database, save files, issue a profile badge, call NADRA, or perform biometric matching. Each project can connect the returned result to its own private storage and duplicate-check flow.
+CNIC Scraper reads document text. It does **not** contact NADRA, confirm that a card is authentic, perform biometric matching, or prove who uploaded it.
 
-## Requirements
+## Hosted API
 
-- Node.js 20.9 or newer
-- A Node.js server environment; do not import this package into browser code
-
-## Build
+The planned endpoint is `https://cnic-scraper.codingmoves.com`. It becomes available after the Vercel project is deployed and its custom domain is connected.
 
 ```sh
-npm install
-npm run build
+# Two images
+curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
+  -F "front=@front.jpg" \
+  -F "back=@back.jpg"
+
+# One two-page PDF
+curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
+  -F "pdf=@cnic-two-pages.pdf"
 ```
 
-The package is not published to npm yet. Until a release is published, use it from another project with the local folder or GitHub repository.
+- Send either one two-page PDF up to 4 MiB, or one front and one back image up to 2 MiB each. These limits keep a multipart upload below Vercel's request-size ceiling on the current no-cost setup.
+- JPG, PNG, WebP, TIFF, and BMP images are supported by the OCR library.
+- `GET /healthz` reports service readiness. `GET /openapi.json` returns the API schema.
+- Browser CORS is public and does not allow credentials or cookies. Server-side clients can call the API directly.
+- A best-effort limit allows 10 verification requests per minute per IP address in each active serverless instance. It is an abuse guard, not authentication or billing enforcement.
+- CNIC numbers are returned as strings so leading zeroes remain intact. Dates use ISO `YYYY-MM-DD`; fields that OCR cannot read are `null`. Urdu-only addresses may not be extracted.
 
-## Use from another local project
+The response contains `schemaVersion`, `cnicNumber`, `cnicNumberDigits`, `fullName`, `fatherName`, `dateOfBirth`, `gender`, `currentAddress`, `permanentAddress`, `portraitImage`, and front/back sharpness scores. The portrait is a cropped JPEG encoded as base64.
 
-From the other project, install this folder by path. Adjust the relative path for your workspace:
+## Use the library in your own backend
+
+Requires Node.js 20.9 or newer. Install from GitHub:
 
 ```sh
-npm install file:../cnic-scraper
+npm install git+https://github.com/Coding-Moves/cnic-scraper.git
 ```
-
-Then call the scraper from a server route or other trusted server code. Use `serializeCnicResult()` when the caller needs a JSON-safe response:
 
 ```ts
 import { readFile } from "node:fs/promises";
@@ -37,87 +45,41 @@ const result = await scanCnicFiles([
   { name: "back.jpg", buffer: await readFile(backPath) },
 ]);
 
-// Keep this data server-side and return it from your own authenticated API.
-res.json(serializeCnicResult(result));
+return Response.json(serializeCnicResult(result));
 ```
 
-The JSON serializer returns typed strings, nullable fields, an ISO `YYYY-MM-DD` birth date, a `male`/`female` gender value, and the cropped portrait as base64 JPEG. The CNIC is a string (formatted and digits-only), not a JSON number: it is an identifier, and a numeric type can remove leading zeroes. Full front and back images are not included in the JSON object.
+Never import this package into browser code. Keep documents and results on a trusted server, enforce your own access controls, and avoid logging OCR text or CNIC identifiers. The library accepts larger files than the hosted endpoint; apps using the hosted endpoint must stay within the limits above.
 
-The response shape is:
-
-```json
-{
-  "schemaVersion": 1,
-  "cnicNumber": "00000-0000000-0",
-  "cnicNumberDigits": "0000000000000",
-  "fullName": "Example Person",
-  "fatherName": null,
-  "dateOfBirth": "2006-03-11",
-  "gender": "female",
-  "currentAddress": null,
-  "permanentAddress": null,
-  "portraitImage": { "mimeType": "image/jpeg", "base64": "..." },
-  "sharpness": { "front": 120.5, "back": 98.25 }
-}
-```
-
-For a PDF, pass one file instead:
-
-```ts
-const result = await scanCnicFiles([
-  { name: "cnic.pdf", buffer: await readFile(pdfPath) },
-]);
-```
-
-After the repository is available to your app, the same call works with the GitHub package source:
+## Run locally
 
 ```sh
-npm install git+https://github.com/Coding-Moves/cnic-scraper.git
-```
-
-You can receive processing updates without exposing OCR text:
-
-```ts
-const result = await scanCnicFiles(files, {
-  portraitSide: "right", // default for the supported CNIC layout
-  onProgress: (event) => {
-    console.info(event.step, event.state);
-  },
-});
-```
-
-## What it checks
-
-1. Accepts exactly two supported images, or one PDF with exactly two pages.
-2. Normalizes image pages to PNG and grayscale buffers, then checks sharpness.
-3. Uses Tesseract.js OCR to find the front-side CNIC number and labels.
-4. Recognizes a back through address or registrar labels, QR-code presence, or a focused “Registrar General” crop when OCR cannot classify it.
-5. Retries automatic orientation detection only for sides that remain unknown.
-6. Returns extracted fields plus normalized front/back buffers and a portrait crop.
-
-The portrait crop defaults to the right side of the front, matching the CNIC layout supported here. Set `portraitSide: "left"` for a card layout with the photo on the left.
-
-The QR detector uses only whether a QR code exists. The decoded payload is discarded and is not returned or logged.
-
-## Returned fields
-
-`fields` contains `cnicNumber`, `fullName`, `fatherName`, `dateOfBirth`, `gender`, `currentAddress`, and `permanentAddress`. English OCR is used for extraction; Urdu address transcription is not included yet, so address fields on Urdu-only cards can be empty.
-
-## Errors
-
-`scanCnicFiles()` throws `CnicScraperError`. Check its `code` property for `MISSING_SIDE`, `BLURRY_IMAGE`, `INVALID_SIDES`, `CNIC_UNREADABLE`, `INVALID_FILE`, or `PROCESSING_FAILED`. Do not include the uploaded image, OCR text, or CNIC number in application logs.
-
-## Duplicate checks and profile badges
-
-Those are application concerns. A consuming project should calculate a keyed fingerprint of the normalized CNIC number, enforce uniqueness in its own database, store the images privately, and issue a badge only after the surrounding product flow succeeds. A readable card and a matching format do not establish official government authenticity.
-
-## Coding Moves page
-
-Project overview: <https://codingmoves.com/lab/cnic-scraper/>
-
-## Development checks
-
-```sh
+npm ci
 npm run typecheck
 npm test
+npm run start:api
 ```
+
+The API listens on `http://localhost:8080`.
+
+## Deployment
+
+The HTTP API runs as a Node.js Express function on Vercel. The root `index.js` exports the Express app, and Vercel's Git integration can create preview deployments for pull requests and production deployments from the configured production branch. No GitHub Actions deployment token is needed.
+
+To connect it:
+
+1. Import `Coding-Moves/cnic-scraper` as a Vercel project with the repository root as the project root.
+2. Keep pull request previews enabled so changes can be checked before merging. Use `/healthz`, `/openapi.json`, and synthetic files under the upload limits for checks.
+3. After the production deployment is ready, add `cnic-scraper.codingmoves.com` in the Vercel project's Domains settings.
+4. In Cloudflare DNS, create the CNAME record with the exact target Vercel displays. Leave the record DNS-only until Vercel verifies it. The main website can remain hosted on Cloudflare.
+
+The signed-in Vercel account is currently on Hobby. Check Vercel's current plan terms before using that account to run a public Coding Moves production service; this project does not upgrade a plan or incur charges. The public endpoint is not ready until the Vercel project and DNS record are configured.
+
+## Privacy and use limits
+
+The API processes uploads in memory and does not save documents or extracted fields to a database or object store. It avoids logging OCR text, CNIC numbers, or image contents and clears input and processed image buffers after preparing a response where the runtime permits. Vercel and Cloudflare still process network and security metadata needed to run the service.
+
+Ask permission before uploading another person's identity document. OCR can make mistakes. Do not use this tool as the sole basis for account, housing, eligibility, or financial decisions.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Use synthetic data in tests and screenshots. Never add a real CNIC image, number, address, or OCR output to this repository.
