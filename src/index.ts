@@ -97,7 +97,7 @@ type RecognizedSide = {
 
 type SideClassification = "front" | "back" | "unknown";
 type TesseractWorker = Awaited<ReturnType<typeof createWorker>>;
-type RecognizedSides = { first: RecognizedSide; second: RecognizedSide; worker: TesseractWorker };
+type RecognizedSides = { first: RecognizedSide; second: RecognizedSide };
 
 function fail(code: CnicScraperErrorCode, message: string): never {
   throw new CnicScraperError(code, message);
@@ -191,13 +191,15 @@ async function normalizeImage(input: Buffer): Promise<NormalizedSide> {
 
   const color = await sharp(imageInput, { limitInputPixels: maxInputPixels, failOn: "error" })
     .rotate()
-    .resize({ width: 2600, height: 2600, fit: "inside", withoutEnlargement: true })
-    .png({ compressionLevel: 6 })
+    .resize({ width: 2000, height: 2000, fit: "inside", withoutEnlargement: true })
+    .png({ compressionLevel: 1 })
     .withMetadata({ density: 300 })
     .toBuffer();
-  const grayscale = await sharp(color).grayscale().png({ compressionLevel: 6 }).toBuffer();
-  const ocrGrayscale = await sharp(grayscale).normalize().sharpen().png({ compressionLevel: 6 }).toBuffer();
-  const dimensions = await sharp(color).metadata();
+  const [grayscale, dimensions] = await Promise.all([
+    sharp(color).grayscale().png({ compressionLevel: 1 }).toBuffer(),
+    sharp(color).metadata(),
+  ]);
+  const ocrGrayscale = await sharp(grayscale).normalize().sharpen().png({ compressionLevel: 1 }).toBuffer();
   if (!dimensions.width || !dimensions.height) fail("INVALID_FILE", "This CNIC image could not be decoded.");
   return { color, grayscale, ocrGrayscale, width: dimensions.width, height: dimensions.height };
 }
@@ -312,6 +314,9 @@ async function registrarCueFromCrop(worker: TesseractWorker, grayscale: Buffer, 
   return /\bREGISTRAR\b/u.test(text) && /\bGENERAL\b/u.test(text);
 }
 
+let sharedWorkerPromise: Promise<TesseractWorker> | null = null;
+let workerQueue: Promise<void> = Promise.resolve();
+
 async function createOcrWorker(timeoutMs = 25_000): Promise<TesseractWorker> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const workerPromise = createWorker("eng", undefined, {
@@ -336,52 +341,76 @@ async function createOcrWorker(timeoutMs = 25_000): Promise<TesseractWorker> {
   }
 }
 
-async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
-  const worker = await createOcrWorker();
-  try {
-    await worker.setParameters({
-      tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
-      preserve_interword_spaces: "1",
-    });
-    const firstResult = await worker.recognize(first.ocrGrayscale);
-    const secondResult = await worker.recognize(second.ocrGrayscale);
-    const analyzeSide = async (side: NormalizedSide, result: Awaited<ReturnType<typeof worker.recognize>>) => {
-      let text = result.data.text;
-      let rotateRadians = result.data.rotateRadians ?? 0;
-      let hasQrCode = false;
-      let hasRegistrarCue = false;
+async function withOcrWorker<T>(run: (worker: TesseractWorker) => Promise<T>): Promise<T> {
+  const previous = workerQueue;
+  let release!: () => void;
+  workerQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
 
-      if (classifyCnicSide(text, { hasQrCode, hasRegistrarCue }) === "unknown") {
-        hasQrCode = await imageHasQrCode(side.color);
-        if (!hasQrCode) {
-          const rotated = await worker.recognize(side.ocrGrayscale, { rotateAuto: true });
-          const rotatedText = rotated.data.text;
-          if (classifyCnicSide(rotatedText, { hasQrCode: false, hasRegistrarCue: false }) !== "unknown" || rotatedText.trim().length > text.trim().length) {
-            text = rotatedText;
-            rotateRadians = rotated.data.rotateRadians ?? 0;
-          }
-          if (classifyCnicSide(text, { hasQrCode: false, hasRegistrarCue: false }) === "unknown") {
-            hasRegistrarCue = await registrarCueFromCrop(worker, side.ocrGrayscale, rotateRadians);
-          }
+  try {
+    if (!sharedWorkerPromise) {
+      sharedWorkerPromise = createOcrWorker().catch((error) => {
+        sharedWorkerPromise = null;
+        throw error;
+      });
+    }
+    const worker = await sharedWorkerPromise;
+    try {
+      return await run(worker);
+    } catch (error) {
+      if (!(error instanceof CnicScraperError)) {
+        sharedWorkerPromise = null;
+        await worker.terminate().catch(() => undefined);
+      }
+      throw error;
+    }
+  } finally {
+    release();
+  }
+}
+
+async function recognizeSides(worker: TesseractWorker, first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
+  await worker.setParameters({
+    tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
+    preserve_interword_spaces: "1",
+  });
+  const firstResult = await worker.recognize(first.ocrGrayscale);
+  const secondResult = await worker.recognize(second.ocrGrayscale);
+  const analyzeSide = async (side: NormalizedSide, result: Awaited<ReturnType<typeof worker.recognize>>) => {
+    let text = result.data.text;
+    let rotateRadians = result.data.rotateRadians ?? 0;
+    let hasQrCode = false;
+    let hasRegistrarCue = false;
+
+    if (classifyCnicSide(text, { hasQrCode, hasRegistrarCue }) === "unknown") {
+      hasQrCode = await imageHasQrCode(side.color);
+      if (!hasQrCode) {
+        const rotated = await worker.recognize(side.ocrGrayscale, { rotateAuto: true });
+        const rotatedText = rotated.data.text;
+        if (classifyCnicSide(rotatedText, { hasQrCode: false, hasRegistrarCue: false }) !== "unknown" || rotatedText.trim().length > text.trim().length) {
+          text = rotatedText;
+          rotateRadians = rotated.data.rotateRadians ?? 0;
+        }
+        if (classifyCnicSide(text, { hasQrCode: false, hasRegistrarCue: false }) === "unknown") {
+          hasRegistrarCue = await registrarCueFromCrop(worker, side.ocrGrayscale, rotateRadians);
         }
       }
+    }
 
-      const correctedAngle = -(rotateRadians || 0) * (180 / Math.PI);
-      const color = Math.abs(correctedAngle) > 0.5
-        ? await sharp(side.color).rotate(correctedAngle).png().toBuffer()
-        : side.color;
-      return { text, color, rotateRadians, hasQrCode, hasRegistrarCue };
-    };
+    const correctedAngle = -(rotateRadians || 0) * (180 / Math.PI);
+    const color = Math.abs(correctedAngle) > 0.5
+      ? await sharp(side.color).rotate(correctedAngle).png({ compressionLevel: 1 }).toBuffer()
+      : side.color;
+    return { text, color, rotateRadians, hasQrCode, hasRegistrarCue };
+  };
 
-    const [firstRecognized, secondRecognized] = await Promise.all([
-      analyzeSide(first, firstResult),
-      analyzeSide(second, secondResult),
-    ]);
-    return { first: firstRecognized, second: secondRecognized, worker };
-  } catch (error) {
-    await worker.terminate();
-    throw error;
-  }
+  const [firstRecognized, secondRecognized] = await Promise.all([
+    analyzeSide(first, firstResult),
+    analyzeSide(second, secondResult),
+  ]);
+  return { first: firstRecognized, second: secondRecognized };
 }
 
 const nextFieldLabel = /\b(?:father(?:\s*\/\s*husband)?\s+name|full\s+name|name|gender|sex|date\s+of\s+birth|date\s+of\s+issue|date\s+of\s+expiry|identity\s+number|current\s+address|permanent\s+address|registrar\s+general)\b/iu;
@@ -472,10 +501,10 @@ async function refineImagePairNames(worker: TesseractWorker, frontColor: Buffer,
         width: Math.round(width * widthRatio),
         height: Math.round(height * heightRatio),
       })
-      .resize({ width: 1800, fit: "inside", withoutEnlargement: false })
+      .resize({ width: 1200, fit: "inside", withoutEnlargement: false })
       .normalize()
       .sharpen()
-      .png()
+      .png({ compressionLevel: 1 })
       .toBuffer();
     return (await worker.recognize(crop)).data.text;
   };
@@ -547,8 +576,8 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
     emit({ step: "checking_clarity", state: "completed" });
 
     emit({ step: "reading_sides", state: "started" });
-    const recognized = await recognizeSides(first, second);
-    try {
+    return await withOcrWorker(async (worker) => {
+      const recognized = await recognizeSides(worker, first, second);
       const firstSide = classifyCnicSide(recognized.first.text, recognized.first);
       const secondSide = classifyCnicSide(recognized.second.text, recognized.second);
       const failure = orientationFailure(firstSide, secondSide);
@@ -560,7 +589,7 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
       emit({ step: "reading_sides", state: "completed" });
 
       emit({ step: "extracting_fields", state: "started" });
-      if (files.length === 2) fields = await refineImagePairNames(recognized.worker, front.color, fields);
+      if (files.length === 2) fields = await refineImagePairNames(worker, front.color, fields);
       const portraitImage = await cropPortrait(front.color, options.portraitSide ?? "right");
       emit({ step: "extracting_fields", state: "completed" });
       return {
@@ -572,9 +601,7 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
           ? { front: firstSharpness, back: secondSharpness }
           : { front: secondSharpness, back: firstSharpness },
       };
-    } finally {
-      await recognized.worker.terminate();
-    }
+    });
   } catch (error) {
     if (error instanceof CnicScraperError) throw error;
     throw new CnicScraperError("PROCESSING_FAILED", "The CNIC files could not be processed. Check the files and try again.");
