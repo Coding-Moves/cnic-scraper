@@ -41,6 +41,19 @@ test("serializes typed JSON fields while preserving CNIC leading zeroes", () => 
   assert.deepEqual(roundTrip.sharpness, { front: 120.5, back: 98.25 });
 });
 
+test("preserves Urdu UTF-8 address strings in serialized JSON", () => {
+  const json = serializeCnicResult(createResult({
+    fields: {
+      currentAddress: "گلشن مثال فیز 1، لاہور",
+      permanentAddress: "مکان نمبر 10، لاہور",
+    },
+  }));
+
+  const roundTrip = JSON.parse(JSON.stringify(json));
+  assert.equal(roundTrip.currentAddress, "گلشن مثال فیز 1، لاہور");
+  assert.equal(roundTrip.permanentAddress, "مکان نمبر 10، لاہور");
+});
+
 test("serializes invalid or unavailable optional fields as null", () => {
   const json = serializeCnicResult(createResult({
     fields: { fullName: "", fatherName: "", dateOfBirth: "31.02.2006", gender: "", currentAddress: "", permanentAddress: "" },
