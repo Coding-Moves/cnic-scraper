@@ -6,7 +6,7 @@ CNIC Scraper reads document text. It does **not** contact NADRA, confirm that a 
 
 ## Hosted API
 
-The planned endpoint is `https://cnic-scraper.codingmoves.com`. It becomes available after the Vercel project is deployed and its custom domain is connected.
+The hosted API is `https://cnic-scraper.codingmoves.com`. Visiting its root redirects to the [Coding Moves Lab upload page](https://codingmoves.com/lab/cnic-scraper/); the API endpoint remains stable for integrations.
 
 ```sh
 # Two images
@@ -25,6 +25,33 @@ curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
 - Browser CORS is public and does not allow credentials or cookies. Server-side clients can call the API directly.
 - A best-effort limit allows 10 verification requests per minute per IP address in each active serverless instance. It is an abuse guard, not authentication or billing enforcement.
 - CNIC numbers are returned as strings so leading zeroes remain intact. Dates use ISO `YYYY-MM-DD`; fields that OCR cannot read are `null`. Urdu-only addresses may not be extracted.
+
+### One-request JavaScript example
+
+The hosted endpoint needs no API key. Send a single `multipart/form-data` request and read the JSON result:
+
+```js
+import { readFile } from "node:fs/promises";
+
+const form = new FormData();
+form.set("front", new Blob([await readFile("front.jpg")], { type: "image/jpeg" }), "front.jpg");
+form.set("back", new Blob([await readFile("back.jpg")], { type: "image/jpeg" }), "back.jpg");
+
+const response = await fetch("https://cnic-scraper.codingmoves.com/v1/verify", {
+  method: "POST",
+  body: form,
+});
+
+const payload = await response.json();
+if (!response.ok) throw new Error(payload.error?.message ?? "CNIC processing failed");
+console.log(payload);
+```
+
+For a PDF, set `form.set("pdf", new Blob([await readFile("cnic.pdf")], { type: "application/pdf" }), "cnic.pdf")` instead of the two image fields. Do not set the multipart `Content-Type` header manually; `fetch` adds the boundary.
+
+### Live progress in the same request
+
+The Lab upload page requests a newline-delimited JSON stream from the same `/v1/verify` endpoint. It shows actual scanner events for preparing pages, checking clarity, reading the card sides, and extracting fields—without a second polling request. The final stream line is either `{ "type": "result", "result": ... }` or `{ "type": "error", "status": ..., "error": ... }`. To use it in another client, send `Accept: application/x-ndjson` and read each response line. Omitting that header keeps the simple single-JSON response shown above.
 
 The response contains `schemaVersion`, `cnicNumber`, `cnicNumberDigits`, `fullName`, `fatherName`, `dateOfBirth`, `gender`, `currentAddress`, `permanentAddress`, `portraitImage`, and front/back sharpness scores. The portrait is a cropped JPEG encoded as base64.
 
@@ -72,7 +99,7 @@ To connect it:
 3. After the production deployment is ready, add `cnic-scraper.codingmoves.com` in the Vercel project's Domains settings.
 4. In Cloudflare DNS, create the CNAME record with the exact target Vercel displays. Leave the record DNS-only until Vercel verifies it. The main website can remain hosted on Cloudflare.
 
-The signed-in Vercel account is currently on Hobby. Check Vercel's current plan terms before using that account to run a public Coding Moves production service; this project does not upgrade a plan or incur charges. The public endpoint is not ready until the Vercel project and DNS record are configured.
+The signed-in Vercel account is currently on Hobby. Check Vercel's current plan terms before using that account to run a public Coding Moves production service; this project does not upgrade a plan or incur charges. The API's base URL is configured once as `https://cnic-scraper.codingmoves.com`; clients should use the `/v1/verify` path instead of adding extra hostnames or DNS records.
 
 ## Privacy and use limits
 
