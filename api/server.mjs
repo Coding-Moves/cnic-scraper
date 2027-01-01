@@ -25,6 +25,10 @@ function sendError(response, status, code, message) {
   return response.status(status).json({ error: { code, message } });
 }
 
+function wantsProgressStream(request) {
+  return request.accepts(["application/json", "application/x-ndjson"]) === "application/x-ndjson";
+}
+
 function inputsFromFiles(files) {
   const pdfs = files.pdf ?? [];
   const fronts = files.front ?? [];
@@ -118,6 +122,10 @@ export function createApp({
     return next();
   });
 
+  app.get("/", (_request, response) => {
+    response.redirect(302, "https://codingmoves.com/lab/cnic-scraper/");
+  });
+
   app.get("/healthz", (_request, response) => {
     setPrivateResponseHeaders(response);
     response.json({ status: "ok" });
@@ -135,18 +143,46 @@ export function createApp({
   ]), async (request, response) => {
     const allFiles = Object.values(request.files ?? {}).flat();
     const inputBuffers = allFiles.map((file) => file.buffer);
+    const progressStream = wantsProgressStream(request);
     let result;
     try {
       const inputs = inputsFromFiles(request.files ?? {});
+      if (progressStream) {
+        setPrivateResponseHeaders(response);
+        response.set("X-Accel-Buffering", "no");
+        response.type("application/x-ndjson");
+        response.flushHeaders();
+        result = await scan(inputs, {
+          onProgress: (event) => {
+            if (!response.destroyed) response.write(`${JSON.stringify({ type: "progress", ...event })}\n`);
+          },
+        });
+        if (response.destroyed) return;
+        response.write(`${JSON.stringify({ type: "result", result: serialize(result) })}\n`);
+        return response.end();
+      }
+
       result = await scan(inputs);
       const body = JSON.stringify(serialize(result));
       setPrivateResponseHeaders(response);
       return response.status(200).type("application/json").send(body);
     } catch (error) {
-      if (error instanceof CnicScraperError) {
-        return sendError(response, statusFor(error.code), error.code, error.message);
+      const status = error instanceof CnicScraperError ? statusFor(error.code) : 500;
+      const code = error instanceof CnicScraperError ? error.code : "PROCESSING_FAILED";
+      const message = error instanceof CnicScraperError
+        ? error.message
+        : "The document could not be processed. Try again with clearer files.";
+      if (progressStream && response.headersSent) {
+        if (!response.destroyed) {
+          response.write(`${JSON.stringify({ type: "error", status, error: { code, message } })}\n`);
+          response.end();
+        }
+        return;
       }
-      return sendError(response, 500, "PROCESSING_FAILED", "The document could not be processed. Try again with clearer files.");
+      if (error instanceof CnicScraperError) {
+        return sendError(response, status, code, message);
+      }
+      return sendError(response, status, code, message);
     } finally {
       for (const buffer of inputBuffers) buffer.fill(0);
       if (result) {

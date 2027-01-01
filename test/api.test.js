@@ -25,6 +25,10 @@ function imageForm({ front = true, back = true } = {}) {
 
 test("health and OpenAPI endpoints are available without caching", async () => {
   await withServer(createApp(), async (base) => {
+    const root = await fetch(base, { redirect: "manual" });
+    assert.equal(root.status, 302);
+    assert.equal(root.headers.get("location"), "https://codingmoves.com/lab/cnic-scraper/");
+
     const health = await fetch(`${base}/healthz`);
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { status: "ok" });
@@ -39,6 +43,79 @@ test("health and OpenAPI endpoints are available without caching", async () => {
     const health = await fetch(`${base}/healthz`);
     assert.equal(health.status, 200);
     assert.deepEqual(await health.json(), { status: "ok" });
+  });
+});
+
+test("streams real scan progress and the result as newline-delimited JSON", async () => {
+  const app = createApp({
+    scan: async (_files, { onProgress }) => {
+      onProgress({ step: "preparing_files", state: "started" });
+      onProgress({ step: "preparing_files", state: "completed" });
+      return { frontImage: Buffer.alloc(0), backImage: Buffer.alloc(0), portraitImage: Buffer.alloc(0) };
+    },
+    serialize: () => ({ schemaVersion: 1, cnicNumber: "00000-0000000-0" }),
+  });
+
+  await withServer(app, async (base) => {
+    const response = await fetch(`${base}/v1/verify`, {
+      method: "POST",
+      headers: { Accept: "Application/X-NDJSON; q=0.8" },
+      body: imageForm(),
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-type"), /application\/x-ndjson/u);
+    const events = (await response.text()).trim().split("\n").map((line) => JSON.parse(line));
+    assert.deepEqual(events, [
+      { type: "progress", step: "preparing_files", state: "started" },
+      { type: "progress", step: "preparing_files", state: "completed" },
+      { type: "result", result: { schemaVersion: 1, cnicNumber: "00000-0000000-0" } },
+    ]);
+  });
+});
+
+test("prefers JSON when Accept quality values reject or deprioritize progress streams", async () => {
+  const app = createApp({
+    scan: async () => ({
+      frontImage: Buffer.alloc(0),
+      backImage: Buffer.alloc(0),
+      portraitImage: Buffer.alloc(0),
+    }),
+    serialize: () => ({ schemaVersion: 1 }),
+  });
+
+  await withServer(app, async (base) => {
+    for (const accept of [
+      "application/x-ndjson;q=0, application/json;q=1",
+      "application/x-ndjson;q=0.5, application/json;q=1",
+    ]) {
+      const response = await fetch(`${base}/v1/verify`, {
+        method: "POST",
+        headers: { Accept: accept },
+        body: imageForm(),
+      });
+      assert.match(response.headers.get("content-type"), /application\/json/u);
+      assert.deepEqual(await response.json(), { schemaVersion: 1 });
+    }
+  });
+});
+
+test("streams processing errors as a terminal error event", async () => {
+  const app = createApp({
+    scan: async () => { throw new CnicScraperError("BLURRY_IMAGE", "The front image is too blurry."); },
+  });
+
+  await withServer(app, async (base) => {
+    const response = await fetch(`${base}/v1/verify`, {
+      method: "POST",
+      headers: { Accept: "application/x-ndjson" },
+      body: imageForm(),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(JSON.parse((await response.text()).trim()), {
+      type: "error",
+      status: 422,
+      error: { code: "BLURRY_IMAGE", message: "The front image is too blurry." },
+    });
   });
 });
 

@@ -3,10 +3,22 @@
   "info": {
     "title": "Coding Moves CNIC Scraper API",
     "version": "0.1.0",
-    "description": "OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity."
+    "description": "OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity. The API root redirects to the Coding Moves Lab user experience."
   },
   "servers": [{ "url": "https://cnic-scraper.codingmoves.com" }],
   "paths": {
+    "/": {
+      "get": {
+        "operationId": "openUserExperience",
+        "summary": "Open the user-facing CNIC Scraper page",
+        "responses": {
+          "302": {
+            "description": "Redirects to the Coding Moves Lab CNIC Scraper page",
+            "headers": { "Location": { "schema": { "type": "string", "format": "uri" } } }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "operationId": "healthCheck",
@@ -25,7 +37,17 @@
       "post": {
         "operationId": "verifyCnicDocument",
         "summary": "Extract fields from one CNIC document upload",
-        "description": "Send either a two-page PDF up to 4 MB in `pdf`, or both images up to 2 MB each in `front` and `back`. Requests are processed in memory and are not saved by the application. Public requests have a best-effort per-instance rate limit.",
+        "description": "Send one two-page PDF up to 4 MiB in `pdf`, or both images up to 2 MiB each in `front` and `back`. The default response is one JSON object. To receive live scan progress in the same request, set `Accept: application/x-ndjson`; each newline-delimited JSON record is a `progress`, `result`, or terminal `error` event. Requests are processed in memory and are not saved by the application. Public requests have a best-effort per-instance rate limit.",
+        "parameters": [
+          {
+            "name": "Accept",
+            "in": "header",
+            "required": false,
+            "description": "Use `application/x-ndjson` to stream scan progress and the final result. Media types are case-insensitive, and quality values are honored when both JSON and NDJSON are accepted. Omit it for the standard JSON response.",
+            "schema": { "type": "string" },
+            "example": "application/x-ndjson"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -40,7 +62,20 @@
           }
         },
         "responses": {
-          "200": { "description": "Extracted fields", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CnicResult" } } } },
+          "200": {
+            "description": "Extracted fields, or a newline-delimited progress stream when requested",
+            "content": {
+              "application/json": { "schema": { "$ref": "#/components/schemas/CnicResult" } },
+              "application/x-ndjson": {
+                "schema": { "type": "string", "description": "Newline-delimited JSON events. Progress events report started/completed scan steps; the final event contains the result or error." },
+                "examples": {
+                  "progress": {
+                    "value": "{\"type\":\"progress\",\"step\":\"reading_sides\",\"state\":\"started\"}\n{\"type\":\"progress\",\"step\":\"reading_sides\",\"state\":\"completed\"}\n{\"type\":\"result\",\"result\":{\"schemaVersion\":1}}"
+                  }
+                }
+              }
+            }
+          },
           "400": { "description": "Invalid file combination or missing side", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
           "413": { "description": "Upload exceeds the size limit", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
           "422": { "description": "Image clarity or OCR checks failed", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } } },
