@@ -2,7 +2,28 @@
   "name": "cnic-scraper",
   "version": "0.1.0",
   "private": true,
-  "description": "Reusable server-side OCR and side checks for Pakistani CNIC images and PDFs",
+  "description": "CNIC Scraper by Coding Moves — open-source Node.js and TypeScript OCR library and JSON API for Pakistani CNIC images and two-page PDFs",
+  "homepage": "https://codingmoves.com/lab/cnic-scraper/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Coding-Moves/cnic-scraper.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Coding-Moves/cnic-scraper/issues"
+  },
+  "license": "MIT",
+  "keywords": [
+    "cnic-scraper",
+    "cnic",
+    "pakistan-cnic",
+    "cnic-ocr",
+    "cnic-parser",
+    "ocr",
+    "tesseract",
+    "coding-moves",
+    "typescript",
+    "express"
+  ],
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
