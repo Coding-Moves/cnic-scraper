@@ -312,12 +312,32 @@ async function registrarCueFromCrop(worker: TesseractWorker, grayscale: Buffer, 
   return /\bREGISTRAR\b/u.test(text) && /\bGENERAL\b/u.test(text);
 }
 
-async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
-  const worker = await createWorker("eng", undefined, {
+async function createOcrWorker(timeoutMs = 25_000): Promise<TesseractWorker> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const workerPromise = createWorker("eng", undefined, {
     langPath: englishData.langPath,
     gzip: englishData.gzip,
     cacheMethod: "none",
   });
+  try {
+    return await Promise.race([
+      workerPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new CnicScraperError("PROCESSING_FAILED", "OCR engine startup timed out. Please retry."));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    workerPromise.then((worker) => worker.terminate().catch(() => undefined), () => undefined);
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function recognizeSides(first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
+  const worker = await createOcrWorker();
   try {
     await worker.setParameters({
       tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,

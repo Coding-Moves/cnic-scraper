@@ -115,7 +115,8 @@ export function createApp({
     if (request.get("origin")) {
       response.set("Access-Control-Allow-Origin", "*");
       response.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      response.set("Access-Control-Allow-Headers", "Content-Type");
+      response.set("Access-Control-Allow-Headers", "Content-Type, Accept");
+      response.set("Access-Control-Expose-Headers", "RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset");
       response.set("Access-Control-Max-Age", "86400");
     }
     if (request.method === "OPTIONS") return response.status(204).end();
