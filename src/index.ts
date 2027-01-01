@@ -97,7 +97,7 @@ type RecognizedSide = {
 
 type SideClassification = "front" | "back" | "unknown";
 type TesseractWorker = Awaited<ReturnType<typeof createWorker>>;
-type RecognizedSides = { first: RecognizedSide; second: RecognizedSide; worker: TesseractWorker };
+type RecognizedSides = { first: RecognizedSide; second: RecognizedSide };
 
 function fail(code: CnicScraperErrorCode, message: string): never {
   throw new CnicScraperError(code, message);
@@ -371,7 +371,7 @@ async function withOcrWorker<T>(run: (worker: TesseractWorker) => Promise<T>): P
   }
 }
 
-async function recognizeSides(worker: TesseractWorker, first: NormalizedSide, second: NormalizedSide): Promise<Omit<RecognizedSides, "worker">> {
+async function recognizeSides(worker: TesseractWorker, first: NormalizedSide, second: NormalizedSide): Promise<RecognizedSides> {
   await worker.setParameters({
     tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT,
     preserve_interword_spaces: "1",
