@@ -534,17 +534,19 @@ function cleanUrduAddress(text: string): string {
     .replace(/^[\u0600-\u06FF\s]{1,18}[:：]\s*/u, "")
     .trim();
   const collected = first ? [first, ...lines.slice(1)] : lines.slice(1);
-  return collected
+  const cleaned = collected
     .map((part) => part.replace(/^[،,:：\s]+|[،,:：\s]+$/gu, "").trim())
     .filter(Boolean)
     .join("، ")
     .slice(0, 500);
+  const arabicLetters = cleaned.match(/[\u0600-\u06FF]/gu)?.length ?? 0;
+  return arabicLetters >= 4 ? cleaned : "";
 }
 
 async function extractUrduAddresses(backColor: Buffer, fields: CnicFields): Promise<CnicFields> {
   if (fields.currentAddress && fields.permanentAddress) return fields;
   const { width = 0, height = 0 } = await sharp(backColor).metadata();
-  if (width < 400 || height < 250) return fields;
+  if (width < 500 || height < 300 || width / height < 1.35 || width / height > 2.1) return fields;
 
   const cropAddress = async (topRatio: number, heightRatio: number) => {
     const crop = await sharp(backColor)
@@ -563,24 +565,28 @@ async function extractUrduAddresses(backColor: Buffer, fields: CnicFields): Prom
     return crop;
   };
 
-  const [currentCrop, permanentCrop] = await Promise.all([
-    !fields.currentAddress ? cropAddress(0.02, 0.25) : null,
-    !fields.permanentAddress ? cropAddress(0.30, 0.22) : null,
-  ]);
+  try {
+    const [currentCrop, permanentCrop] = await Promise.all([
+      !fields.currentAddress ? cropAddress(0.02, 0.25) : null,
+      !fields.permanentAddress ? cropAddress(0.30, 0.22) : null,
+    ]);
 
-  return withUrduOcrWorker(async (urduWorker) => {
-    await urduWorker.setParameters({
-      tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK,
-      preserve_interword_spaces: "1",
+    return await withUrduOcrWorker(async (urduWorker) => {
+      await urduWorker.setParameters({
+        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK,
+        preserve_interword_spaces: "1",
+      });
+      const currentText = currentCrop ? (await urduWorker.recognize(currentCrop)).data.text : "";
+      const permanentText = permanentCrop ? (await urduWorker.recognize(permanentCrop)).data.text : "";
+      return {
+        ...fields,
+        currentAddress: fields.currentAddress || cleanUrduAddress(currentText),
+        permanentAddress: fields.permanentAddress || cleanUrduAddress(permanentText),
+      };
     });
-    const currentText = currentCrop ? (await urduWorker.recognize(currentCrop)).data.text : "";
-    const permanentText = permanentCrop ? (await urduWorker.recognize(permanentCrop)).data.text : "";
-    return {
-      ...fields,
-      currentAddress: fields.currentAddress || cleanUrduAddress(currentText),
-      permanentAddress: fields.permanentAddress || cleanUrduAddress(permanentText),
-    };
-  });
+  } catch {
+    return fields;
+  }
 }
 
 async function refineImagePairNames(worker: TesseractWorker, frontColor: Buffer, fields: CnicFields): Promise<CnicFields> {
