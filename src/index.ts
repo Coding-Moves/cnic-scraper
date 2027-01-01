@@ -6,6 +6,7 @@ import { pdf } from "pdf-to-img";
 
 const require = createRequire(import.meta.url);
 const englishData = require("@tesseract.js-data/eng") as { langPath: string; gzip: boolean };
+const urduData = require("@tesseract.js-data/urd") as { langPath: string; gzip: boolean };
 const supportedFormats = new Set(["jpeg", "png", "webp", "tiff", "bmp"]);
 const maxInputPixels = 40_000_000;
 const maxImageBytes = 10 * 1024 * 1024;
@@ -316,12 +317,18 @@ async function registrarCueFromCrop(worker: TesseractWorker, grayscale: Buffer, 
 
 let sharedWorkerPromise: Promise<TesseractWorker> | null = null;
 let workerQueue: Promise<void> = Promise.resolve();
+let sharedUrduWorkerPromise: Promise<TesseractWorker> | null = null;
+let urduWorkerQueue: Promise<void> = Promise.resolve();
 
-async function createOcrWorker(timeoutMs = 25_000): Promise<TesseractWorker> {
+async function createOcrWorker(
+  lang: "eng" | "urd",
+  data: { langPath: string; gzip: boolean },
+  timeoutMs = 25_000,
+): Promise<TesseractWorker> {
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const workerPromise = createWorker("eng", undefined, {
-    langPath: englishData.langPath,
-    gzip: englishData.gzip,
+  const workerPromise = createWorker(lang, undefined, {
+    langPath: data.langPath,
+    gzip: data.gzip,
     cacheMethod: "none",
   });
   try {
@@ -351,7 +358,7 @@ async function withOcrWorker<T>(run: (worker: TesseractWorker) => Promise<T>): P
 
   try {
     if (!sharedWorkerPromise) {
-      sharedWorkerPromise = createOcrWorker().catch((error) => {
+      sharedWorkerPromise = createOcrWorker("eng", englishData).catch((error) => {
         sharedWorkerPromise = null;
         throw error;
       });
@@ -362,6 +369,36 @@ async function withOcrWorker<T>(run: (worker: TesseractWorker) => Promise<T>): P
     } catch (error) {
       if (!(error instanceof CnicScraperError)) {
         sharedWorkerPromise = null;
+        await worker.terminate().catch(() => undefined);
+      }
+      throw error;
+    }
+  } finally {
+    release();
+  }
+}
+
+async function withUrduOcrWorker<T>(run: (worker: TesseractWorker) => Promise<T>): Promise<T> {
+  const previous = urduWorkerQueue;
+  let release!: () => void;
+  urduWorkerQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous;
+
+  try {
+    if (!sharedUrduWorkerPromise) {
+      sharedUrduWorkerPromise = createOcrWorker("urd", urduData).catch((error) => {
+        sharedUrduWorkerPromise = null;
+        throw error;
+      });
+    }
+    const worker = await sharedUrduWorkerPromise;
+    try {
+      return await run(worker);
+    } catch (error) {
+      if (!(error instanceof CnicScraperError)) {
+        sharedUrduWorkerPromise = null;
         await worker.terminate().catch(() => undefined);
       }
       throw error;
@@ -485,6 +522,73 @@ function extractFields(frontText: string, backText: string): CnicFields {
   };
 }
 
+function cleanUrduAddress(text: string): string {
+  const lines = text
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/\s+/gu, " ").trim())
+    .filter((line) => /[\u0600-\u06FF]/u.test(line));
+  if (!lines.length) return "";
+
+  const first = lines[0]
+    .replace(/^(?:موجودہ\s*پت[ہھ]?|مستقل\s*پت[ہھ]?)\s*[:：\-–—]?\s*/u, "")
+    .replace(/^[\u0600-\u06FF\s]{1,18}[:：]\s*/u, "")
+    .trim();
+  const collected = first ? [first, ...lines.slice(1)] : lines.slice(1);
+  const cleaned = collected
+    .map((part) => part.replace(/^[،,:：\s]+|[،,:：\s]+$/gu, "").trim())
+    .filter(Boolean)
+    .join("، ")
+    .slice(0, 500);
+  const arabicLetters = cleaned.match(/[\u0600-\u06FF]/gu)?.length ?? 0;
+  return arabicLetters >= 4 ? cleaned : "";
+}
+
+async function extractUrduAddresses(backColor: Buffer, fields: CnicFields): Promise<CnicFields> {
+  if (fields.currentAddress && fields.permanentAddress) return fields;
+  const { width = 0, height = 0 } = await sharp(backColor).metadata();
+  if (width < 500 || height < 300 || width / height < 1.35 || width / height > 2.1) return fields;
+
+  const cropAddress = async (topRatio: number, heightRatio: number) => {
+    const crop = await sharp(backColor)
+      .extract({
+        left: Math.round(width * 0.12),
+        top: Math.round(height * topRatio),
+        width: Math.round(width * 0.64),
+        height: Math.round(height * heightRatio),
+      })
+      .resize({ width: 1400, fit: "inside", withoutEnlargement: false })
+      .grayscale()
+      .normalize()
+      .sharpen()
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    return crop;
+  };
+
+  try {
+    const [currentCrop, permanentCrop] = await Promise.all([
+      !fields.currentAddress ? cropAddress(0.02, 0.25) : null,
+      !fields.permanentAddress ? cropAddress(0.30, 0.22) : null,
+    ]);
+
+    return await withUrduOcrWorker(async (urduWorker) => {
+      await urduWorker.setParameters({
+        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK,
+        preserve_interword_spaces: "1",
+      });
+      const currentText = currentCrop ? (await urduWorker.recognize(currentCrop)).data.text : "";
+      const permanentText = permanentCrop ? (await urduWorker.recognize(permanentCrop)).data.text : "";
+      return {
+        ...fields,
+        currentAddress: fields.currentAddress || cleanUrduAddress(currentText),
+        permanentAddress: fields.permanentAddress || cleanUrduAddress(permanentText),
+      };
+    });
+  } catch {
+    return fields;
+  }
+}
+
 async function refineImagePairNames(worker: TesseractWorker, frontColor: Buffer, fields: CnicFields): Promise<CnicFields> {
   const { width = 0, height = 0 } = await sharp(frontColor).metadata();
   if (width < 500 || height < 300 || width / height < 1.35 || width / height > 2.1) return fields;
@@ -590,6 +694,7 @@ export async function scanCnicFiles(files: readonly CnicInputFile[], options: Cn
 
       emit({ step: "extracting_fields", state: "started" });
       if (files.length === 2) fields = await refineImagePairNames(worker, front.color, fields);
+      fields = await extractUrduAddresses(back.color, fields);
       const portraitImage = await cropPortrait(front.color, options.portraitSide ?? "right");
       emit({ step: "extracting_fields", state: "completed" });
       return {

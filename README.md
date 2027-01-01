@@ -28,7 +28,7 @@ curl -X POST "https://cnic-scraper.codingmoves.com/v1/verify" \
 - `GET /healthz` reports service readiness. `GET /openapi.json` returns the API schema.
 - Browser CORS is public and does not allow credentials or cookies. Server-side clients can call the API directly.
 - A best-effort limit allows 10 verification requests per minute per IP address in each active serverless instance. It is an abuse guard, not authentication or billing enforcement.
-- CNIC numbers are returned as strings so leading zeroes remain intact. Dates use ISO `YYYY-MM-DD`; fields that OCR cannot read are `null`. Urdu-only addresses may not be extracted.
+- CNIC numbers are returned as strings so leading zeroes remain intact. Dates use ISO `YYYY-MM-DD`; fields that OCR cannot read are `null`. Urdu-only addresses on Smart CNICs are extracted on a best-effort basis using Tesseract `urd`.
 
 ### One-request JavaScript example
 
