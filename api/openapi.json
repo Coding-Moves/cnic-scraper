@@ -1,9 +1,13 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "Coding Moves CNIC Scraper API",
+    "title": "CNIC Scraper API by Coding Moves",
     "version": "0.1.0",
-    "description": "OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity. The API root redirects to the Coding Moves Lab user experience."
+    "description": "CNIC Scraper by Coding Moves: OCR for two Pakistani CNIC images or one two-page PDF. This API extracts text and does not check government records, card authenticity, or biometric identity. The API root redirects to the Coding Moves Lab user experience."
+  },
+  "externalDocs": {
+    "description": "Try CNIC Scraper live on Coding Moves Lab",
+    "url": "https://codingmoves.com/lab/cnic-scraper/"
   },
   "servers": [{ "url": "https://cnic-scraper.codingmoves.com" }],
   "paths": {

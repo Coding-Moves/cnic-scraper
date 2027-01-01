@@ -1,6 +1,10 @@
-# CNIC Scraper
+# CNIC Scraper by Coding Moves
 
-An open-source Node.js and TypeScript OCR library with an Express API for reading text from Pakistani CNIC images and two-page PDFs. It returns structured JSON and does not need an API key.
+**CNIC Scraper** is an open-source Node.js and TypeScript OCR library with a free hosted JSON API for reading structured text from Pakistani CNIC images and two-page PDFs—no API key required.
+
+- **Try it live**: [CNIC Scraper by Coding Moves](https://codingmoves.com/lab/cnic-scraper/)
+- **Hosted API**: `https://cnic-scraper.codingmoves.com/v1/verify`
+- **OpenAPI 3.1 schema**: `https://cnic-scraper.codingmoves.com/openapi.json`
 
 CNIC Scraper reads document text. It does **not** contact NADRA, confirm that a card is authentic, perform biometric matching, or prove who uploaded it.
 
