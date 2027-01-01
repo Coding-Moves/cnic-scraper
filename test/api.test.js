@@ -221,6 +221,19 @@ test("rejects a PDF that exceeds the Vercel-safe upload limit", async () => {
 
 test("allows public browser clients without enabling credentialed CORS", async () => {
   await withServer(createApp(), async (base) => {
+    const preflight = await fetch(`${base}/v1/verify`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "https://codingmoves.com",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "Accept, Content-Type",
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers.get("access-control-allow-origin"), "*");
+    assert.match(preflight.headers.get("access-control-allow-headers"), /\bAccept\b/u);
+    assert.match(preflight.headers.get("access-control-expose-headers"), /\bRateLimit-Remaining\b/u);
+
     const response = await fetch(`${base}/healthz`, { headers: { Origin: "https://untrusted.example" } });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("access-control-allow-origin"), "*");
